@@ -21,7 +21,17 @@ from .clock import now_iso
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from ..storage.repos import Repos
 
-__all__ = ["MEMORY_PRIORITY", "PRIVILEGED_SOURCES", "MemoryKind", "MemoryService", "MemoryWriteError"]
+__all__ = [
+    "CONFIDENCE_INFERRED",
+    "CONFIDENCE_OBSERVED",
+    "MEMORY_PRIORITY",
+    "PRIVILEGED_SOURCES",
+    "MemoryKind",
+    "MemoryService",
+    "MemoryWriteError",
+    "coerce_confidence",
+    "diversify_by_source",
+]
 
 
 class MemoryKind(StrEnum):
@@ -46,9 +56,21 @@ MEMORY_PRIORITY: dict[str, int] = {
 #: 只有人类/系统通道能写入的来源（agent 不得伪造，避免污染 hint）
 PRIVILEGED_SOURCES: frozenset[str] = frozenset({"human", "system"})
 
+#: v12：结论置信度——实际观测到（observed）还是推断出来（inferred）。
+#: 只有 observed 才能支撑把 Idea 判成 verified（见 idea_transition 的校验）。
+CONFIDENCE_OBSERVED = "observed"
+CONFIDENCE_INFERRED = "inferred"
+CONFIDENCES: frozenset[str] = frozenset({CONFIDENCE_OBSERVED, CONFIDENCE_INFERRED})
+
 
 class MemoryWriteError(ValueError):
     """非法的 Memory 写入。"""
+
+
+def coerce_confidence(value: str | None) -> str:
+    """归一化置信度（未知值按 observed 处理，避免旧调用方全被拒）。"""
+    text = str(value or "").strip().lower()
+    return text if text in CONFIDENCES else CONFIDENCE_OBSERVED
 
 
 def coerce_kind(value: str | MemoryKind) -> MemoryKind:
@@ -60,6 +82,51 @@ def coerce_kind(value: str | MemoryKind) -> MemoryKind:
     except ValueError as exc:
         allowed = "/".join(k.value for k in MemoryKind)
         raise MemoryWriteError(f"未知的 memory 类型：{value!r}（可选：{allowed}）") from exc
+
+
+def diversify_by_source(memories: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """按"产出它的方向（fromIdeaId）"轮转取样，让 N 条结论尽量覆盖 N 个方向。
+
+    动机：一处入口常被反复确认出 5~6 条琐碎事实。按"最近优先"取 6 条，Worker 就只能看到
+    一个方向；轮转之后同样 6 条覆盖 6 个方向，等于用同样的 token 换更大的视野。
+    同一方向内部的顺序仍是时间倒序（同方向的上下文本来该放一起看）。
+
+    没有来源（``fromIdeaId`` 为空）的条目**不参与轮转**、优先全部保留：它们通常是
+    bootstrap 阶段的全局结论（技术栈、可达性、凭据），价值高于某个方向的过程细节。
+    """
+    if limit <= 0:
+        return []
+    globals_: list[dict[str, Any]] = []
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for memory in memories:
+        source = str(memory.get("fromIdeaId") or "").strip()
+        if not source:
+            globals_.append(memory)
+            continue
+        if source not in groups:
+            groups[source] = []
+            order.append(source)
+        groups[source].append(memory)
+
+    picked: list[dict[str, Any]] = list(globals_[:limit])
+    seen = {id(m) for m in picked}
+    while len(picked) < limit:
+        progressed = False
+        for source in order:
+            if len(picked) >= limit:
+                break
+            bucket = groups[source]
+            if not bucket:
+                continue
+            item = bucket.pop(0)
+            if id(item) in seen:
+                continue
+            picked.append(item)
+            progressed = True
+        if not progressed:
+            break
+    return picked
 
 
 class MemoryService:
@@ -79,6 +146,9 @@ class MemoryService:
         solver_run_id: str | None = None,
         actor: str = "agent",
         allow_privileged_source: bool = False,
+        asset: str = "",
+        confidence: str = CONFIDENCE_OBSERVED,
+        evidence: str = "",
     ) -> dict[str, Any]:
         """追加一条 Memory。
 
@@ -97,14 +167,26 @@ class MemoryService:
             raise MemoryWriteError("hint 只能由人类/系统通道写入（agent 不得伪造人类提示）")
         if normalized_source in PRIVILEGED_SOURCES and not allow_privileged_source:
             raise MemoryWriteError(f"来源 {normalized_source} 属于特权通道，当前调用方无权写入")
-        return await self.repos.memories.append(
+        clean_confidence = coerce_confidence(confidence)
+        clean_evidence = " ".join((evidence or "").split())[:400]
+        memory = await self.repos.memories.append(
             challenge_id=challenge_id,
             kind=resolved.value,
             summary=clean_summary,
             body=body or "",
             source=normalized_source,
             solver_run_id=solver_run_id,
+            confidence=clean_confidence,
+            evidence=clean_evidence,
         )
+        # v11：资产锚点在业务层落索引，所有写入路径（工具/系统/人工）都能被覆盖度视图看到
+        clean_asset = " ".join((asset or "").split())[:200]
+        if clean_asset:
+            try:
+                await self.repos.asset_index.record(challenge_id, clean_asset, "memory", str(memory["id"]))
+            except Exception:  # noqa: BLE001 - 索引失败不影响 Memory 本体
+                pass
+        return memory
 
     # ------------------------------------------------------------------
     async def recent(
@@ -113,11 +195,18 @@ class MemoryService:
         *,
         limit: int = 6,
         kinds: list[str] | None = None,
+        diversify: bool = True,
     ) -> list[dict[str, Any]]:
-        """按渲染优先级取最近若干条（同 kind 内按时间倒序）。"""
-        rows = await self.repos.memories.list(challenge_id, kinds=kinds, limit=max(limit * 4, limit))
+        """按渲染优先级取最近若干条（同 kind 内按时间倒序）。
+
+        ``diversify=True``（默认）时按来源方向轮转，避免同一方向的琐碎结论挤掉其他方向
+        ——账本越用越厚时，这一步决定 Worker 每轮看到的 6 条是否有信息量。
+        """
+        rows = await self.repos.memories.list(challenge_id, kinds=kinds, limit=max(limit * 6, 24))
         rows.sort(key=lambda m: (MEMORY_PRIORITY.get(m["kind"], 0), m.get("createdAt") or ""), reverse=True)
-        return rows[:limit]
+        if not diversify:
+            return rows[:limit]
+        return diversify_by_source(rows, limit)
 
     async def query(
         self,

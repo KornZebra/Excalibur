@@ -44,6 +44,29 @@ class Chunk:
     embeddings: list[float] | None = None
 
 
+_FM_NAME = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
+_FM_NAME_LINE = re.compile(r"^name:\s*(.+)$", re.M)
+_H1_LINE = re.compile(r"^#\s+(.+)$", re.M)
+
+
+def extract_title(text: str, fallback: str) -> str:
+    """取一个**人能读**的标题：首个一级标题 > frontmatter 的 name > 文件名。
+
+    为什么不能只用文件名：语料目录通常是 ``<skill>/SKILL.md``，文件名全是 ``SKILL``，
+    注入到 prompt 里就是三条一模一样的「【SKILL】」，模型完全无法区分。
+    """
+    head = (text or "")[:1500]
+    match = _H1_LINE.search(head)
+    if match:
+        return match.group(1).strip().strip("`# ")[:80] or fallback
+    fence = _FM_NAME.match(head)
+    if fence:
+        name_match = _FM_NAME_LINE.search(fence.group(1))
+        if name_match:
+            return name_match.group(1).strip().strip("\"'")[:80] or fallback
+    return fallback
+
+
 def chunk_text(text: str, *, size: int = 800, overlap: int = 120) -> list[str]:
     """按段落边界切块，块间保留 overlap 个字符的上下文。"""
     text = (text or "").strip()
@@ -118,7 +141,7 @@ class KnowledgeIndex:
                 text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            title = path.stem
+            title = extract_title(text, path.stem)
             tags = [p.name for p in path.parents[:2] if p.name and p.name != corpus_dir.name]
             self.add_document(
                 title=title,
@@ -224,4 +247,5 @@ class KnowledgeIndex:
         return len(self.chunks)
 
 
-__all__ = ["Chunk", "KnowledgeIndex", "chunk_text", "tokenize"]
+__all__ = [
+    "extract_title","Chunk", "KnowledgeIndex", "chunk_text", "tokenize"]

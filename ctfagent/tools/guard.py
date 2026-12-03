@@ -26,7 +26,7 @@ if TYPE_CHECKING:  # 仅用于类型标注，避免与 executor 形成运行时�
     from .executor import ProcessResult
 
 #: 单条工具结果默认上限（字节）
-DEFAULT_MAX_RESULT_BYTES = 12_000
+DEFAULT_MAX_RESULT_BYTES = 30_000
 #: 摘要里保留的头部/尾部字节数
 HEAD_BYTES = 2_048
 TAIL_BYTES = 3_072

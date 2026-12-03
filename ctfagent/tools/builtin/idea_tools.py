@@ -17,11 +17,33 @@ from typing import Any
 
 from ...models.types import ToolOutcome
 from ...state.ideas import IdeaService, IdeaTransitionError
-from ...state.memory import MemoryService, MemoryWriteError
+from ...state.memory import (
+    CONFIDENCE_INFERRED,
+    CONFIDENCE_OBSERVED,
+    MemoryService,
+    MemoryWriteError,
+    coerce_confidence,
+)
 from ..context import ToolContext
 from ..guard import soft_failure, wrap_exception
 
 logger = logging.getLogger(__name__)
+
+
+def _wake_ledger(ctx: ToolContext, reason: str) -> None:
+    """v14：账本有新结论时唤醒控制回路（可选钩子；未注入时静默跳过）。
+
+    只在"新结论"上触发：``fact``/``evidence`` 写回与 ``verified`` 迁移都可能让
+    某条 Idea 的 ``fact:<关键词>`` 依赖就绪，早一轮派发就能省下一整段等待。
+    失败/note 之类不触发——它们不改变"哪些方向可派发"。
+    """
+    hook = ctx.service("ledger_wake") if hasattr(ctx, "service") else None
+    if hook is None:
+        return
+    try:
+        hook(reason)
+    except Exception:  # noqa: BLE001 - 唤醒失败绝不影响写入本身
+        logger.debug("账本唤醒钩子失败：%s", reason, exc_info=True)
 
 
 def _challenge_id(ctx: ToolContext) -> str:
@@ -53,19 +75,51 @@ async def idea_upsert(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
             )
         )
     idea_id = str(args.get("idea_id") or "").strip() or None
+    # v11：前置依赖（idea:/todo:/fact:）与资产锚点（目标端点/主机/文件）
+    depends_on = args.get("depends_on") or args.get("dependsOn") or []
+    asset = str(args.get("asset") or "").strip()
+    # v12：意图契约（假设 / 验证方式 / 成立判据 / 血缘）
+    hypothesis = str(args.get("hypothesis") or "").strip()
+    verify_method = str(args.get("verify_method") or args.get("verifyMethod") or "").strip()
+    expected_evidence = str(
+        args.get("expected_evidence") or args.get("expectedEvidence") or ""
+    ).strip()
+    raw_parents = args.get("parent_ids") or args.get("parentIds") or []
+    if isinstance(raw_parents, str):
+        raw_parents = [raw_parents]
+    parent_ids = [str(x).strip() for x in raw_parents if str(x).strip()][:8]
     # M2：因果边——该方向从哪些事实推来（可选；最多 8 条，不存在的忽略）
     raw_from = args.get("from") or []
     if isinstance(raw_from, str):
         raw_from = [raw_from]
     from_ids = [str(x).strip() for x in raw_from if str(x).strip()][:8]
+    contract_on = bool(getattr(ctx.config.state_v2, "intent_contract", True))
     try:
-        idea, created = await IdeaService(ctx.repos).upsert(
-            challenge_id, text, idea_id=idea_id, created_by=ctx.agent_id or "agent"
+        outcome = await IdeaService(ctx.repos).upsert_contract(
+            challenge_id,
+            text,
+            idea_id=idea_id,
+            created_by=ctx.agent_id or "agent",
+            depends_on=depends_on,
+            asset=asset,
+            hypothesis=hypothesis,
+            verify_method=verify_method,
+            expected_evidence=expected_evidence,
+            parent_ids=parent_ids,
+            strict=contract_on
+            and bool(getattr(ctx.config.state_v2, "intent_contract_strict", True)),
+            dedupe=contract_on,
+            reject_threshold=float(getattr(ctx.config.state_v2, "dedupe_threshold", 0.85) or 0.85),
+            review_threshold=float(
+                getattr(ctx.config.state_v2, "dedupe_review_threshold", 0.6) or 0.6
+            ),
         )
     except IdeaTransitionError as exc:
         return ToolOutcome.error(soft_failure(str(exc), tool="idea_upsert"))
     except Exception as exc:  # noqa: BLE001 - 软失败：账本写入失败不能中断循环
         return ToolOutcome.error(wrap_exception(exc, tool="idea_upsert"))
+
+    idea, created = outcome.idea, outcome.created
 
     # M2：写入因果边（不存在的来源忽略，不阻断创建）
     linked: list[str] = []
@@ -93,6 +147,8 @@ async def idea_upsert(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
             "message": f"{verb} Idea：{idea['text'][:60]}",
             "ideaId": idea["id"],
             "tool": "idea_upsert",
+            "dedupeOf": outcome.dedupe_of,
+            "similarity": outcome.similarity,
         },
     )
     lines = [
@@ -103,10 +159,62 @@ async def idea_upsert(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
         lines.append(f"- 来源事实：{' + '.join(linked)}")
     if missing:
         lines.append(f"- 注意：以下来源不存在，已忽略：{', '.join(missing)}")
-    lines.append(
-        "下一步：由 Dispatcher 认领后转 testing；若你已在本轮认领，直接 idea_transition(status=testing)。"
-    )
+    for warning in outcome.warnings:
+        lines.append(f"- 去重提示：{warning}")
+    if outcome.missing_fields:
+        lines.append(
+            "- 契约缺字段："
+            + "、".join(outcome.missing_fields)
+            + "（补全会让去重更准、续派时更能接上进度；用 idea_upsert 带 idea_id 补充即可）"
+        )
+    idea_meta = idea.get("meta") or {}
+    if idea_meta.get("depends_on"):
+        lines.append(f"- 前置依赖：{', '.join(idea_meta['depends_on'])}（全部满足后才会被派发）")
+    if idea_meta.get("asset"):
+        lines.append(f"- 资产锚点：{idea_meta['asset']}")
+    if not created:
+        lines.append(
+            "下一步：**不要再重复声明同一方向**——要么用 idea_transition 推进它，"
+            "要么换一个可区分的验证方式再声明。"
+        )
+    else:
+        lines.append(
+            "下一步：由 Dispatcher 认领后转 testing；若你已在本轮认领，直接 idea_transition(status=testing)。"
+        )
     return ToolOutcome.ok("\n".join(lines))
+
+
+async def _inferred_only_blocker(ctx: ToolContext, challenge_id: str, idea_id: str) -> str | None:
+    """v12：只有推断、没有任何观测证据时，不允许把方向判成 verified。
+
+    为什么卡这一条：长 run 后段模型会基于"看起来很对的推断"继续往下走，最后产出一个
+    漂亮的假结论。账本里把 observed / inferred 分开记之后，这里就是最后一道闸门——
+    只有 inferred 支撑的 verified 一律拒绝，让它要么补一条 observed 事实，要么老实判 failed。
+    """
+    try:
+        sources = await ctx.repos.ideas.sources_of(challenge_id, [idea_id])
+        refs = list(sources.get(idea_id) or [])
+        facts: list[dict[str, Any]] = []
+        for ref in refs:
+            memory = await ctx.repos.memories.get(ref)
+            if memory is not None:
+                facts.append(memory)
+        if ctx.run_id:
+            for memory in await ctx.repos.memories.recent_for_solver(ctx.run_id, limit=20):
+                if str(memory.get("kind") or "") in ("fact", "evidence"):
+                    facts.append(memory)
+    except Exception:  # noqa: BLE001 - 校验失败不阻塞状态机（宁可放行也不误伤）
+        logger.debug("verified 证据校验失败", exc_info=True)
+        return None
+    if not facts:
+        return None  # 没有可核对的记录 ⇒ 不额外加码（evidence_summary 已经必填）
+    if any(coerce_confidence(m.get("confidence")) != CONFIDENCE_INFERRED for m in facts):
+        return None
+    return (
+        "当前方向只有 inferred（推断）结论，没有任何 observed（实际观测）证据，不能判 verified。"
+        "请二选一：① 补一条带 evidence 的 observed fact（命令 + 关键输出）后再转 verified；"
+        "② 如果确实没验证成功，改判 failed / exhausted 并写清已排除的路径。"
+    )
 
 
 async def idea_transition(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
@@ -122,7 +230,7 @@ async def idea_transition(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome
             soft_failure(
                 "缺少 idea_id 或 status 参数",
                 tool="idea_transition",
-                hint="status ∈ pending/testing/verified/failed/skipped",
+                hint="status ∈ testing/verified/failed/exhausted/blocked/stopped/skipped",
             )
         )
     if status.lower() in {"verified", "failed"} and not evidence:
@@ -133,6 +241,12 @@ async def idea_transition(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome
                 hint="verified 举例：`/admin 返回 flag{...}，与题目格式一致`；failed 举例：`/backup/ 返回 404，目录不存在`。",
             )
         )
+    if status.lower() == "verified":
+        blocker = await _inferred_only_blocker(ctx, challenge_id, idea_id)
+        if blocker is not None:
+            return ToolOutcome.error(
+                soft_failure(blocker, tool="idea_transition", hint="推断不等于验证：先看到，再声称。")
+            )
     try:
         result = await IdeaService(ctx.repos).transition(
             challenge_id,
@@ -164,6 +278,8 @@ async def idea_transition(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome
         "text": result.idea.get("text", ""),
         "memoryId": (result.memory or {}).get("id"),
     }
+    if result.to_status.value == "verified":
+        _wake_ledger(ctx, "idea:verified")
     try:
         from ...events import EventType
 
@@ -200,6 +316,10 @@ async def memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     kind = str(args.get("kind") or "").strip()
     summary = str(args.get("summary") or "").strip()
     body = str(args.get("body") or "").strip()
+    asset = str(args.get("asset") or "").strip()
+    # v12 写回纪律：观测 vs 推断 + 一行证据（压缩时 pin 住）
+    confidence = str(args.get("confidence") or "").strip() or CONFIDENCE_OBSERVED
+    evidence = str(args.get("evidence") or "").strip()
     if not kind or not summary:
         return ToolOutcome.error(
             soft_failure(
@@ -218,6 +338,9 @@ async def memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
             source="agent",
             solver_run_id=ctx.run_id or None,
             actor=ctx.agent_id or "agent",
+            asset=asset,
+            confidence=confidence,
+            evidence=evidence,
         )
     except MemoryWriteError as exc:
         return ToolOutcome.error(soft_failure(str(exc), tool="memory_write"))
@@ -232,11 +355,26 @@ async def memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
             "tool": "memory_write",
         },
     )
-    return ToolOutcome.ok(
-        f"已追加 Memory `{memory['id']}`（kind={memory['kind']}, source={memory['source']}）。\n"
-        f"- summary：{memory['summary']}\n"
-        f"- body 长度：{len(memory['body'])} 字符（不占用上下文，需要时 blackboard_query 取回）"
-    )
+    if memory["kind"] in ("fact", "evidence"):
+        _wake_ledger(ctx, f"memory:{memory['kind']}")
+    resolved_confidence = coerce_confidence(memory.get("confidence"))
+    if resolved_confidence == CONFIDENCE_OBSERVED and not memory.get("evidence"):
+        lead = "（提醒：这条结论标为 observed 但没有 evidence 行，压缩时无法被 pin 住，建议补上命令与关键输出）"
+    elif resolved_confidence == CONFIDENCE_INFERRED:
+        lead = "（这条是**推断**，不能单独支撑把 Idea 判成 verified；需要一条 observed 结论配合）"
+    else:
+        lead = ""
+    lines = [
+        f"已追加 Memory `{memory['id']}`（kind={memory['kind']}, source={memory['source']},"
+        f" confidence={resolved_confidence}）。",
+        f"- summary：{memory['summary']}",
+        f"- body 长度：{len(memory['body'])} 字符（不占用上下文，需要时 blackboard_query 取回）",
+    ]
+    if memory.get("evidence"):
+        lines.append(f"- evidence：{memory['evidence'][:160]}")
+    if lead:
+        lines.append(lead)
+    return ToolOutcome.ok("\n".join(lines))
 
 
 async def _resolve_project_id(explicit: str, ctx: ToolContext) -> str | None:
@@ -378,4 +516,176 @@ async def blackboard_query(args: dict[str, Any], ctx: ToolContext) -> ToolOutcom
     return ToolOutcome.ok("\n".join(lines))
 
 
-__all__ = ["blackboard_query", "idea_transition", "idea_upsert", "memory_write"]
+# ---------------------------------------------------------------------------
+# v11：ARTEX 三机制落地工具（控制面仍由 Dispatcher/Policy 确定性决策）
+# ---------------------------------------------------------------------------
+async def trace_note(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
+    """记录一条过程痕迹（未升级为 fact 的观察，其他 Solver 可检索复用）。"""
+    challenge_id = _challenge_id(ctx)
+    if not challenge_id:
+        return _missing_challenge("trace_note")
+    summary = str(args.get("summary") or "").strip()
+    if not summary:
+        return ToolOutcome.error(
+            soft_failure(
+                "缺少 summary：过程痕迹必须写清「观察到什么 + 在哪 + 如何复现」。",
+                tool="trace_note",
+                hint="trace 是过程线索，不会自动成为 fact；确认后仍要用 memory_write 写 fact。",
+            )
+        )
+    kind = str(args.get("kind") or "observation").strip().lower()
+    detail = str(args.get("detail") or "").strip()
+    asset = str(args.get("asset") or "").strip()
+    try:
+        trace = await ctx.repos.solver_traces.append(
+            challenge_id=challenge_id,
+            solver_run_id=str(ctx.run_id or ctx.agent_id or "agent"),
+            kind=kind,
+            summary=summary,
+            detail=detail,
+            asset=asset,
+        )
+        if asset:
+            await ctx.repos.asset_index.record(challenge_id, asset, "trace", str(trace["id"]))
+    except Exception as exc:  # noqa: BLE001
+        return ToolOutcome.error(wrap_exception(exc, tool="trace_note"))
+    return ToolOutcome.ok(
+        f"已记录过程痕迹 `{trace['id']}`（kind={trace['kind']}）。\n"
+        f"- summary：{trace['summary']}\n"
+        "- 其他 Solver 可用 trace_search 检索；确认后请用 memory_write 升级为 fact。"
+    )
+
+
+async def trace_search(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
+    """检索其他 Solver 的过程痕迹（默认排除自己，避免重复侦察）。"""
+    challenge_id = _challenge_id(ctx)
+    if not challenge_id:
+        return _missing_challenge("trace_search")
+    query = str(args.get("query") or "").strip()
+    asset = str(args.get("asset") or "").strip()
+    limit = max(1, min(20, int(args.get("limit") or 8)))
+    include_self = bool(args.get("include_self") or False)
+    try:
+        traces = await ctx.repos.solver_traces.search(
+            challenge_id,
+            query=query,
+            asset=asset,
+            exclude_solver_run_id="" if include_self else str(ctx.run_id or ""),
+            limit=limit,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return ToolOutcome.error(wrap_exception(exc, tool="trace_search"))
+    if not traces:
+        return ToolOutcome.ok("没有匹配的过程痕迹。可改用更宽泛的 query，或先 trace_note 留下自己的观察。")
+    lines = [f"找到 {len(traces)} 条过程痕迹（仅当前题目）："]
+    for trace in traces:
+        lines.append(
+            f"- `{trace['id']}` [{trace['kind']}] {trace['summary']}"
+            + (f" [asset={trace['asset']}]" if trace.get("asset") else "")
+            + f" (by {trace.get('solverRunId') or 'unknown'})"
+        )
+        if trace.get("detail"):
+            lines.append(f"  ```\n  {trace['detail'][:1200]}\n  ```")
+    lines.append("注意：过程痕迹尚未经确认；验证后请用 memory_write 升级为 fact。")
+    return ToolOutcome.ok("\n".join(lines))
+
+
+async def todo_upsert(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
+    """写入/更新按题持久的 todo 节点（跨 Solver 会话共享，参与确定性依赖判定）。"""
+    challenge_id = _challenge_id(ctx)
+    if not challenge_id:
+        return _missing_challenge("todo_upsert")
+    content = str(args.get("content") or "").strip()
+    if not content:
+        return ToolOutcome.error(soft_failure("缺少 content：todo 必须写清可完成的一步。", tool="todo_upsert"))
+    from ...state.ideas import normalize_dependencies
+
+    todo_id = str(args.get("id") or "").strip() or None
+    status = str(args.get("status") or "pending").strip().lower()
+    deps = normalize_dependencies(args.get("depends_on") or args.get("dependsOn") or [])
+    asset = str(args.get("asset") or "").strip()
+    idea_id = str(args.get("idea_id") or "").strip()
+    try:
+        todo = await ctx.repos.challenge_todos.upsert(
+            challenge_id=challenge_id,
+            content=content,
+            todo_id=todo_id,
+            status=status,
+            depends_on=deps,
+            asset=asset,
+            idea_id=idea_id,
+        )
+        if asset:
+            await ctx.repos.asset_index.record(challenge_id, asset, "todo", str(todo["id"]))
+    except Exception as exc:  # noqa: BLE001
+        return ToolOutcome.error(wrap_exception(exc, tool="todo_upsert"))
+    return ToolOutcome.ok(
+        f"已写入持久 todo `{todo['id']}`（{todo['status']}，第 {todo['position'] + 1} 步）。\n"
+        f"- 内容：{todo['content']}\n"
+        + (f"- 前置依赖：{', '.join(todo['dependsOn'])}\n" if todo["dependsOn"] else "")
+        + ("提示：前置 todo 标记 completed 后，依赖它的 Idea 才可能被 Dispatcher 派发。")
+    )
+
+
+async def todo_query(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
+    """查看按题持久的 todo 链（含状态与依赖）。"""
+    challenge_id = _challenge_id(ctx)
+    if not challenge_id:
+        return _missing_challenge("todo_query")
+    status = str(args.get("status") or "").strip() or None
+    limit = max(1, min(100, int(args.get("limit") or 30)))
+    statuses = [status] if status else None
+    try:
+        todos = await ctx.repos.challenge_todos.list(challenge_id, statuses=statuses, limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        return ToolOutcome.error(wrap_exception(exc, tool="todo_query"))
+    if not todos:
+        return ToolOutcome.ok("当前题目尚无持久 todo。可用 todo_upsert 建立按依赖排序的计划链。")
+    lines = [f"# 持久 todo 链（challenge={challenge_id}，{len(todos)} 步）"]
+    for todo in todos:
+        lines.append(
+            f"- `{todo['id']}` [{todo['status']}] {todo['content']}"
+            + (f" ← {','.join(todo['dependsOn'])}" if todo["dependsOn"] else "")
+            + (f" [asset={todo['asset']}]" if todo.get("asset") else "")
+        )
+    return ToolOutcome.ok("\n".join(lines))
+
+
+async def coverage_query(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
+    """查看目标资产覆盖度（哪些端点/主机已侦察、哪些仍未被触碰）。"""
+    challenge_id = _challenge_id(ctx)
+    if not challenge_id:
+        return _missing_challenge("coverage_query")
+    limit = max(1, min(50, int(args.get("limit") or 30)))
+    try:
+        rows = await ctx.repos.asset_index.coverage(challenge_id, limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        return ToolOutcome.error(wrap_exception(exc, tool="coverage_query"))
+    if not rows:
+        return ToolOutcome.ok(
+            "尚无资产锚点。给 idea_upsert / memory_write / trace_note 传 asset 参数即可建立覆盖度视图。"
+        )
+    label = {"verified": "已验证", "scouted": "已侦察", "unstaked": "仅声明"}
+    lines = [f"# 资产覆盖度（challenge={challenge_id}，{len(rows)} 个资产）"]
+    for row in rows:
+        lines.append(
+            f"- {row['asset']} [{label.get(row['status'], row['status'])}] "
+            f"ideas={row['ideas']} todos={row['todos']} facts={row['factMemories']} traces={row['traces']}"
+        )
+    untouched = [r["asset"] for r in rows if r["status"] == "unstaked"]
+    if untouched:
+        lines.append("提示：以上「仅声明」资产尚未侦察/沉淀，优先安排而不是重复已覆盖的方向。")
+    return ToolOutcome.ok("\n".join(lines))
+
+
+__all__ = [
+    "blackboard_query",
+    "coverage_query",
+    "idea_transition",
+    "idea_upsert",
+    "memory_write",
+    "todo_query",
+    "todo_upsert",
+    "trace_note",
+    "trace_search",
+]

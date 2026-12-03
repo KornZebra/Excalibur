@@ -591,6 +591,16 @@ class Runtime:
         payload["memories"] = await self.repos.memories.list(challenge_id, limit=100)
         payload["solverRuns"] = await self.repos.solver_runs.list(challenge_id, limit=100)
         payload["flags"] = await self.repos.flags.list_by_challenge(challenge_id, limit=20)
+        # v11：持久 todo 链 / 过程痕迹 / 资产覆盖度（旧库未迁移时降级为空，不影响快照）
+        try:
+            payload["todos"] = await self.repos.challenge_todos.list(challenge_id, limit=50)
+            payload["traces"] = await self.repos.solver_traces.search(challenge_id, limit=20)
+            payload["assetCoverage"] = await self.repos.asset_index.coverage(challenge_id, limit=50)
+        except Exception:  # noqa: BLE001
+            logger.debug("v11 扩展快照读取失败 challenge=%s", challenge_id, exc_info=True)
+            payload.setdefault("todos", [])
+            payload.setdefault("traces", [])
+            payload.setdefault("assetCoverage", [])
         payload["session"] = await self.repos.challenge_sessions.get(challenge_id)
         payload["live"] = session.to_dict() if session is not None else None
         return payload

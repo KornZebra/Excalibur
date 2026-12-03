@@ -71,7 +71,7 @@
 
     <div class="topbar-right">
       <span class="chip" id="health-chip" data-tone="">● 连接中…</span>
-      <span class="chip" id="mode-chip">单代理</span>
+      <span class="chip" id="mode-chip">多代理 · deep</span>
       <div class="theme-switch" id="theme-switch" role="group" aria-label="主题切换"></div>
       <button type="button" class="icon-btn" id="btn-minimal" title="极简隐藏模式（新窗口）" aria-label="极简隐藏模式">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>
@@ -136,8 +136,8 @@
     <section class="side-block">
       <div class="side-title">运行模式</div>
       <div class="seg" id="mode-switch" role="group" aria-label="代理模式">
-        <button type="button" data-mode="single" class="on">单代理</button>
-        <button type="button" data-mode="multi">多代理</button>
+        <button type="button" data-mode="single">单代理</button>
+        <button type="button" data-mode="multi" class="on">多代理</button>
       </div>
       <label class="field" id="orch-field" hidden>
         <span class="field-label">编排策略</span>
@@ -273,7 +273,7 @@
     </section>
 
 
-    <!-- v2 挑战控制台（blackboard 模式：Dispatcher + 账本 + Solver 三栏状态板） -->
+    <!-- 竞赛指挥台 -->
     <section class="view" data-view="competition" hidden>
       <div class="view-body" id="competition-view"></div>
     </section>
@@ -411,9 +411,7 @@
 <script src="js/hitl.js"></script>
 <script src="js/admin.js"></script>
 <script src="js/projects.js"></script>
-<script src="js/challenge.js"></script>
 <script src="js/competition.js"></script>
-<script src="js/challenges.js"></script>
 <script src="js/dashboard.js"></script>
 <script src="js/config.js"></script>
 <script src="js/models.js"></script>

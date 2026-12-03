@@ -14,7 +14,7 @@
 
   var state = {
     // 运行配置
-    mode: 'multi',              // single | multi
+    mode: 'multi',               // single | multi
     orchestration: 'deep',       // deep | plan_execute
     health: null,
     online: false,
@@ -37,6 +37,7 @@
 
     // 运行态
     running: false,
+    runSeq: 0,                  // 每次启动任务自增，避免停止兜底误伤后续新任务
     runId: null,
     controller: null,
     cancelled: false,
@@ -55,7 +56,7 @@
     pendingSteerCard: null, // 本地已渲染、等待服务端 id 的引导气泡（防重复渲染）
 
     // 路由
-    route: '/chat'
+    route: '/chat'              // 默认进入对话（AI 解题入口）
   };
 
   var refs = {};
@@ -357,47 +358,15 @@
   }
 
   /* ------------------------------ 题目模块（U13） ------------------------------ */
-  // 列表 / 创建 / 批量启动自主解题 全部委托给 js/challenges.js
-  // （声明式渲染 + 并发调度，并发上限取自配置 challenge.max_concurrent_runs）。
-  /** 题目视图渲染：列表 / 作战图 两种模式（模式持久化，切回列表保留滚动与勾选）。 */
+  // 独立题目控制台已移除：题目数据仅用于会话绑定与下拉选择，解题统一在对话中完成。
   function renderChallengesView() {
-    // 作战图模式已移除（U44）：题目视图只有列表模式
-    if (refs.chModeBar) {
-      Array.prototype.forEach.call(refs.chModeBar.querySelectorAll('button[data-chmode]'), function (btn) {
-        btn.classList.toggle('on', btn.getAttribute('data-chmode') === 'list');
-      });
-    }
-    if (refs.chBoardView) refs.chBoardView.hidden = true;
-    if (refs.chListView) refs.chListView.hidden = false;
-    if (!refs.challengesView) return;  // 题目视图入口已移除
-    if (!CTFA.challengesView || typeof CTFA.challengesView.render !== 'function') return;
-    CTFA.challengesView.render(refs.challengesView, {
-      challenges: state.challenges,
-      conversations: state.conversations,
-      config: state.config,
-      selectedId: state.challengeId,
-      reload: loadChallenges,
-      onSelect: function (id) { setSelectedChallenge(id); setRoute('/chat'); }
-    });
+    return;
   }
 
-  var CH_MODE_KEY = 'ctfa.challengeMode';
-  function challengeMode() {
-    return 'list';
-  }
-
-  function setChallengeMode(mode) {
-    // 作战图模式已移除：清掉历史 localStorage 值，只渲染列表
-    try { global.localStorage.removeItem(CH_MODE_KEY); } catch (e) { /* 隐私模式忽略 */ }
-    renderChallengesView();
-  }
-
-  /** "从当前会话创建题目"卡片：把已有对话（含附件与已有结论）升级为题目，控制台接手不重复劳动。 */
-  /** 统一的题目选择入口：state/下拉框/卡片/控制台四处状态一次同步到位。 */
+  /** 统一的题目选择入口：同步下拉框与会话绑定，解题仍在对话中进行。 */
   function setSelectedChallenge(id) {
     state.challengeId = id || null;
     renderChallengeSelect();
-    renderChallengesView();
   }
 
 
@@ -535,6 +504,8 @@
   }
 
   function applyRoute(path) {
+    // 已移除的控制台路由：旧书签 / 已保存 hash 一律回落对话，避免空白页。
+    if (path === '/challenges') path = '/chat';
     var m = /^\/c\/(.+)$/.exec(path);
     if (m) {
       var id = decodeURIComponent(m[1]);
@@ -556,9 +527,6 @@
       CTFA.dashboardView.render(refs.dashboardView);
       CTFA.dashboardView.load();
     }
-    // 题目模块入口已移除：直接访问 /challenges 回落对话页
-    // （题目数据、看板统计、单题控制台均不受影响）
-    if (path === '/challenges') path = '/chat';
     state.route = path;
     var view = (path.replace(/^\//, '') || 'chat');
     // U37：输入框只在对话视图显示（配置/工具/子代理等页面不出现底部对话框）
@@ -997,7 +965,7 @@
     var body = { text: text };
     if (state.challengeId) body.challengeId = state.challengeId;
     body.mode = state.mode;
-    if (state.mode === 'multi') body.orchestration = state.orchestration;
+    if (body.mode === 'multi') body.orchestration = state.orchestration;
     var attachmentIds = CTFA.attachments ? CTFA.attachments.pendingIds() : [];
     if (attachmentIds.length) body.attachmentIds = attachmentIds;
     // 模型选择：带上当前选中的通道（空 = 后端走全局默认 failover 链）
@@ -1008,6 +976,7 @@
 
   /** 任务启动时的本地视图复位（与运行绑定的部分） */
   function beginLocalRun() {
+    state.runSeq += 1;
     state.running = true;
     state.cancelled = false;
     state.runId = null;
@@ -1024,6 +993,8 @@
 
   /** 运行收尾：done / task_done / 失败后统一走这里（事件流是长驻的，不再绑定 finally） */
   function finishLocalRun(stateText, tone) {
+    // 幂等：取消兜底与 task_done/done 可能竞态到达，只做一次收尾
+    if (!state.running) return;
     state.running = false;
     state.controller = null;
     state.runId = null;
@@ -1066,11 +1037,13 @@
         if (CTFA.attachments) CTFA.attachments.setConversation(conversation.id);
       }
 
-      beginLocalRun();
+      // 先把用户气泡落到时间线，再开启运行：beginRun() 会创建助手占位卡，
+      // 两者顺序颠倒会让用户消息被挤到占位卡下方（切换会话重绘后才恢复）。
       localEcho = text;
       var echoAttachments = CTFA.attachments ? CTFA.attachments.pendingSummary() : [];
       CTFA.timeline.appendUserMessage(text, { attachments: echoAttachments });
       state.messages.push({ id: 'local-' + Date.now(), role: 'user', content: text, createdAt: new Date().toISOString() });
+      beginLocalRun();
 
       var resp = await CTFA.api.sendConversationMessage(state.conversationId, buildConversationMessageBody(text));
       if (resp && resp.taskId) state.runId = resp.taskId;
@@ -1128,26 +1101,41 @@
     return ok;
   }
 
+  /** 强制收尾：后端未能及时推送 task_done 时，本地也必须退出"取消中"状态 */
+  function forceFinishCancel() {
+    if (!state.running) return;
+    state.cancelled = true;
+    if (state.steer.controller) {
+      try { state.steer.controller.abort(); } catch (err) { /* ignore */ }
+      state.steer.controller = null;
+    }
+    state.steer.wanted = false;
+    finishLocalRun('已取消', 'warn');
+  }
+
   function stopRun() {
     if (!state.running) return;
+    var stopSeq = state.runSeq;
     CTFA.timeline.notice('正在请求取消任务…', 'warn');
     refs.runStatus.textContent = '取消中…';
 
     if (state.conversationId) {
       // 会话级取消：hard 立即中止（含进行中的工具）；排队消息保留，不静默丢弃
-      CTFA.api.cancelConversationTask(state.conversationId, 'hard').catch(function (err) {
+      CTFA.api.cancelConversationTask(state.conversationId, 'hard').then(function (info) {
+        if (info && info.ok === false) forceFinishCancel();
+      }).catch(function (err) {
         CTFA.timeline.notice('取消请求失败：' + err.message, 'error');
+        forceFinishCancel();
       });
-      // 兜底：若后端若干秒内未推送 task_done 并收尾，则本地断开事件流
+      // 兜底：后端未在 5 秒内推送 task_done 就本地收尾；runSeq 变化说明已开启新任务，不误伤
       global.setTimeout(function () {
-        if (state.running && state.steer.controller) {
-          state.cancelled = true;
-          state.steer.controller.abort();
-        }
+        if (state.running && state.runSeq === stopSeq) forceFinishCancel();
       }, 5000);
-    } else if (state.controller) {
-      state.cancelled = true;
-      state.controller.abort();
+    } else {
+      if (state.controller) {
+        try { state.controller.abort(); } catch (err) { /* ignore */ }
+      }
+      forceFinishCancel();
     }
   }
 
@@ -1479,8 +1467,6 @@
     doc.addEventListener('click', function (e) {
       var btn = e.target.closest('button[data-route]');
       if (btn) setRoute(btn.getAttribute('data-route'));
-      var modeBtn = e.target.closest('button[data-chmode]');
-      if (modeBtn) setChallengeMode(modeBtn.getAttribute('data-chmode'));
     });
 
     // 模式切换
@@ -1530,7 +1516,7 @@
       if (!tlInner || !window.MutationObserver) return;
       var refresh = function () {
         // 只认真实消息/流式节点；timeline 的 .empty-state 占位不算（否则空会话 hero 闪现后即沉底）
-        var has = !!tlInner.querySelector('.msg-user, .msg-assistant, .msg-system, .tool-card, .thinking');
+        var has = !!tlInner.querySelector('.msg-user, .msg-agent, .msg-assistant, .msg-system, .tool-card, .thinking');
         doc.body.classList.toggle('composer-float', !has);
       };
       // 持久引用，防止 observer 被 GC 后回调失效（页面会卡在悬浮态）
@@ -1685,10 +1671,6 @@
       progressEl: $('progress-line'),
       usageBadge: $('usage-badge'),
       notices: $('notices'),
-      challengesView: $('ch-list-view'),
-      chModeBar: $('ch-mode'),
-      chListView: $('ch-list-view'),
-      chBoardView: $('ch-board-view'),
       dashboardView: $('dashboard-view'),
       competitionView: $('competition-view'),
       toolsView: $('tools-view'),
@@ -1704,7 +1686,6 @@
       queueHint: $('queue-hint')
     };
 
-    // v2 挑战控制台（blackboard 模式）：独立模块，未加载时静默跳过
     if (CTFA.projects && typeof CTFA.projects.init === 'function') {
       CTFA.projects.init({
         list: $('project-list'),

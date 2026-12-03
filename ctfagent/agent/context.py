@@ -163,6 +163,7 @@ def compress_messages(
     ledger: IntentLedger | None = None,
     summary: str | None = None,
     note: str = "",
+    pins: list[str] | None = None,
 ) -> list[ChatMessage]:
     """激进压缩：丢最旧块 + 工具输出再截断 + 注入摘要/意图账本。
 
@@ -216,6 +217,12 @@ def compress_messages(
         header_parts.append("## 之前进展摘要\n" + condense_whitespace(summary))
     if ledger is not None and ledger.entries:
         header_parts.append(ledger.render())
+    # v12：账本事实 pin——摘要化会丢精度（"大概打过 / 可能能注入"），
+    # 已确认事实与未完成方向的契约必须按原文留在上下文里。
+    if pins:
+        header_parts.append(
+            "## 已确认事实（原文保留，压缩不丢失）\n" + "\n".join(f"- {line}" for line in pins[:30])
+        )
     header_parts.append(
         "请依据以上摘要与黑板索引继续解题；不要重复已失败的命令，必要时用 blackboard_list 查看已确认事实。"
     )

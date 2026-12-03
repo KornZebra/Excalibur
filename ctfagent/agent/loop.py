@@ -25,14 +25,15 @@ from typing import Any
 from ..config import AppConfig
 from ..events import EventType
 from ..models.resilience import ContextOverflowError, ModelClient
-from ..scope import fact_scope
 from ..models.types import ChatMessage, ModelResponse, ToolCall, ToolOutcome, Usage
+from ..scope import fact_scope
 from ..storage.repos import Repos, new_id
 from ..tools.context import ToolContext
 from ..tools.execution_service import ExecutionService
 from ..tools.guard import command_preview, soft_failure
 from ..tools.registry import ToolDefinition, ToolRegistry
 from ..tools.yaml_loader import build_argv
+from .budget import AgentBudget
 from .context import (
     ContextPolicy,
     build_context,
@@ -77,6 +78,42 @@ TRUNCATION_CONTINUE_PROMPT = """你的上一条回复达到最大生成长度被
 请立刻纠正：
 1. 直接发起工具调用推进任务（工具调用不需要先写在正文里）；
 2. 正文只写必要的简短分析，不要复述已确认的内容，不要重复之前的计划。"""
+
+#: v12 结算阶段注入（工具已收缩为账本+只读）
+SETTLEMENT_NOTICE = """【结算阶段】本轮预算已用尽（已走 {steps} 步，上限 {total} 步）。
+
+现在**不要再开新方向**，工具已收缩为「账本 + 只读」。只做三件事：
+1. 把已经确认但还没写回账本的结论**逐条**写回去（memory_write / idea_upsert）；
+2. 用 idea_transition 收尾你认领的 Idea：
+   - 走通 → verified（evidence_summary 写如何验证成功）；
+   - 确认此路不通 → failed（写清**已排除的路径**，这是给后续 Solver 的关键情报）；
+   - 只是被预算掐断、仍有下文 → exhausted（会被自动续派，不要写成 failed）；
+   - 外部故障 → blocked；
+3. 最后用一段纯文本总结：做到哪一步、下一步该做什么（后续会接着这里继续）。
+
+不要在结算阶段重跑任何探测命令——那只会再花一次钱得出同样的结论。"""
+
+
+#: v13：可在同一轮并发执行的**纯查询**工具（不写账本、不落盘、不弹人工审批）。
+#: ``bash_readonly`` 虽然有白名单校验，但仍可能被 HITL 升级成人工审批，
+#: 并发弹多个审批比串行更糟，因此故意不放进这个集合。
+PARALLEL_READONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "list_dir",
+        "glob",
+        "grep",
+        "blackboard_query",
+        "blackboard_get",
+        "blackboard_list",
+        "blackboard_search",
+        "trace_search",
+        "todo_query",
+        "coverage_query",
+        "tool_search",
+        "challenge_info",
+    }
+)
 
 
 async def _noop_emit(event_type: str, data: dict[str, Any]) -> None:
@@ -176,6 +213,11 @@ class AgentRunner:
         attachment_ids: list[str] | None = None,
         steering: Any = None,
         pre_persisted_user_message_id: str | None = None,
+        settlement_turns: int = 0,
+        settlement_tool_names: list[str] | None = None,
+        settle_after_seconds: float = 0.0,
+        hard_deadline_seconds: float = 0.0,
+        task_remaining_seconds: float | None = None,
     ) -> RunResult:
         """执行一次运行。
 
@@ -186,6 +228,11 @@ class AgentRunner:
 
         ``pre_persisted_user_message_id``（与 steering 配套）：统一消息入口已把触发
         消息落库，运行内跳过重复落库、只补发 ``message_saved`` 事件。
+
+        ``settlement_turns``（v12 预算结算）：>0 时启用"主线 → 结算"两段式——
+        步数/软墙钟用尽后**不结束运行**，而是切换工具集（``settlement_tool_names``）
+        继续 ``settlement_turns`` 步，让模型把已有结论写回账本。此时撞上限的
+        ``status`` 是 ``exhausted``（可续派），而不是 ``max_iterations``（失败语义）。
         """
         emit = emit or _noop_emit
         cancel_event = cancel_event or asyncio.Event()
@@ -193,6 +240,15 @@ class AgentRunner:
         agent_cfg = self.config.agent
         if max_iterations is None:
             max_iterations = agent_cfg.sub_agent_max_iterations if is_sub_agent else agent_cfg.max_iterations
+        # v12：预算分三段（explore → settle → hard_stop），命中只降档不结束
+        budget = AgentBudget(
+            explore_iterations=max(1, int(max_iterations)),
+            settle_iterations=max(0, int(settlement_turns or 0)),
+            explore_seconds=max(0.0, float(settle_after_seconds or 0.0)),
+            hard_seconds=max(0.0, float(hard_deadline_seconds or 0.0)),
+            task_remaining_seconds=task_remaining_seconds,
+        )
+        total_iterations = budget.total_iterations if budget.settlement_enabled else max_iterations
 
         # ---------------- 会话 ----------------
         if new_conversation:
@@ -308,7 +364,7 @@ class AgentRunner:
                 logger.warning("附件关联到消息失败", exc_info=True)
         await emit(
             "progress",
-            {"stage": "start", "message": f"开始解题循环（最多 {max_iterations} 步）", "iteration": 0},
+            {"stage": "start", "message": f"开始解题循环（最多 {total_iterations} 步）", "iteration": 0},
         )
 
         ctx = ToolContext(
@@ -358,14 +414,52 @@ class AgentRunner:
         )
 
         # ---------------- 主循环 ----------------
+        started_monotonic = time.monotonic()
+        settlement = False
         try:
-            while iteration < max_iterations:
+            while iteration < total_iterations:
                 iteration += 1
                 counters["iteration"] = iteration
                 if cancel_event.is_set():
                     status = "cancelled"
                     await emit(EventType.CANCELLED, {"reason": "用户请求停止"})
                     break
+
+                # ---- v12 预算降档：explore → settle → hard_stop ----
+                # 命中步数/软墙钟不结束运行，而是收窄工具集并进入结算；只有硬上限才停。
+                if budget.settlement_enabled:
+                    phase = budget.phase(time.monotonic() - started_monotonic, iteration)
+                    if phase == "hard_stop":
+                        status = "exhausted"
+                        await emit(
+                            "progress",
+                            {
+                                "stage": "budget_hard_stop",
+                                "message": "已达到硬预算上限，停止本轮（结论按可续派归档）",
+                                "iteration": iteration,
+                            },
+                        )
+                        break
+                    if phase == "settle" and not settlement:
+                        settlement = True
+                        if settlement_tool_names:
+                            narrowed = self._select_tools(settlement_tool_names)
+                            if narrowed:
+                                tools = narrowed
+                                schemas = [t.openai_schema() for t in tools]
+                                allowed_names = {t.name for t in tools}
+                        note = SETTLEMENT_NOTICE.format(
+                            steps=iteration - 1, total=total_iterations
+                        )
+                        messages.append(ChatMessage.system(note))
+                        await emit(
+                            "progress",
+                            {
+                                "stage": "settlement",
+                                "message": "预算已用尽，进入结算阶段：工具收缩为账本+只读，先把结论写回",
+                                "iteration": iteration,
+                            },
+                        )
 
                 # ---- 安全点（Steering）：上一轮（含工具）已结束，下一轮请求构建之前 ----
                 # 取消时先于 drain 判定：被取消则任务结束，消息保持 queued（不出现
@@ -428,7 +522,8 @@ class AgentRunner:
                     "progress",
                     {
                         "stage": "iteration",
-                        "message": f"第 {iteration}/{max_iterations} 步",
+                        "message": f"第 {iteration}/{total_iterations} 步"
+                        + ("·结算" if settlement else ""),
                         "iteration": iteration,
                     },
                 )
@@ -442,6 +537,8 @@ class AgentRunner:
                         ledger=ledger,
                         counters=counters,
                         interrupt_event=interrupt_event,
+                        cancel_event=cancel_event,
+                        pins_provider=lambda: self._ledger_pins(challenge_id),
                     )
                 except _RoundInterrupted:
                     # 用户中断当前轮：安全点（主循环顶部）会取出引导队列注入，续跑下一轮
@@ -583,9 +680,14 @@ class AgentRunner:
                 if response.content.strip():
                     await emit(EventType.PLANNING, {"content": response.content})
 
+                # v13：连续只读工具攒成一批并发执行（写类/审查类保持串行）。
+                # 结果按**发起顺序**回填，tool_call_id 一一对应，模型侧语义与串行完全一致。
+                readonly_batch: list[ToolCall] = []
+
                 for tool_call in response.tool_calls:
                     if interrupt_event is not None and interrupt_event.is_set():
                         interrupt_event.clear()
+                        readonly_batch.clear()  # 中断语义：还没发出去的调用直接丢弃
                         await emit(
                             "progress",
                             {
@@ -596,8 +698,23 @@ class AgentRunner:
                         )
                         break
                     if cancel_event.is_set():
+                        readonly_batch.clear()
                         status = "cancelled"
                         break
+                    if self._parallel_readonly(tool_call):
+                        readonly_batch.append(tool_call)
+                        continue
+                    await self._drain_readonly_batch(
+                        readonly_batch,
+                        ctx=ctx,
+                        allowed_names=allowed_names,
+                        emit=emit,
+                        counters=counters,
+                        messages=messages,
+                        conversation_id=conversation_id,
+                        trace=trace,
+                        iteration=iteration,
+                    )
                     content, is_error, execution_id, persisted = await self._handle_tool_call(
                         tool_call, ctx=ctx, allowed_names=allowed_names, emit=emit, counters=counters
                     )
@@ -616,16 +733,32 @@ class AgentRunner:
                             "content": content[:2000],
                         }
                     )
+                await self._drain_readonly_batch(
+                    readonly_batch,
+                    ctx=ctx,
+                    allowed_names=allowed_names,
+                    emit=emit,
+                    counters=counters,
+                    messages=messages,
+                    conversation_id=conversation_id,
+                    trace=trace,
+                    iteration=iteration,
+                )
                 if status == "cancelled":
                     break
 
             else:
-                status = "max_iterations"
+                # v12：两段式预算下，撞上限是"本轮预算用尽"而不是"这条方向失败"
+                status = "exhausted" if budget.settlement_enabled else "max_iterations"
                 await emit(
                     "progress",
                     {
-                        "stage": "max_iterations",
-                        "message": f"达到最大迭代次数 {max_iterations}，停止本轮",
+                        "stage": "max_iterations" if not budget.settlement_enabled else "budget_exhausted",
+                        "message": (
+                            f"达到最大迭代次数 {total_iterations}，停止本轮"
+                            if not budget.settlement_enabled
+                            else f"预算用尽（共 {total_iterations} 步，含结算阶段），本轮按可续派归档"
+                        ),
                         "iteration": iteration,
                     },
                 )
@@ -724,6 +857,116 @@ class AgentRunner:
         )
 
     # ------------------------------------------------------------------
+    # v12：压缩 pin（账本事实原文保留）
+    # ------------------------------------------------------------------
+    @staticmethod
+    async def _pins(provider: Any) -> list[str]:
+        """安全地取 pin 行（provider 失败不能让压缩整体失败）。"""
+        if provider is None:
+            return []
+        try:
+            value = provider()
+            if asyncio.iscoroutine(value):
+                value = await value
+            return [str(line) for line in (value or []) if str(line).strip()]
+        except Exception:  # noqa: BLE001
+            logger.debug("压缩 pin 构造失败", exc_info=True)
+            return []
+
+    async def _ledger_pins(self, challenge_id: str | None) -> list[str]:
+        """压缩时必须按原文保留的账本行：已确认事实 / 已排除路径 / 未完成方向契约。
+
+        为什么必须 pin：摘要模型会把"参数走预编译、无回显"压成"注入疑似不可用"，
+        精度一旦丢了，后续轮次就会重新试一遍——这正是"压缩后重复侦察"的根因。
+        """
+        if not challenge_id or not self.config.state_v2.enabled:
+            return []
+        lines: list[str] = []
+        try:
+            facts = await self.repos.memories.list(
+                challenge_id, kinds=["fact", "evidence"], limit=12
+            )
+            for memory in facts:
+                tag = "推断" if str(memory.get("confidence") or "") == "inferred" else "观测"
+                line = f"[{tag}] {memory.get('summary') or ''}"
+                evidence = str(memory.get("evidence") or "").strip()
+                if evidence:
+                    line += f"（证据：{evidence[:160]}）"
+                lines.append(line)
+            failures = await self.repos.memories.list(challenge_id, kinds=["failure"], limit=6)
+            lines.extend(f"[已排除] {m.get('summary') or ''}" for m in failures)
+            open_ideas = await self.repos.ideas.list(
+                challenge_id, statuses=["pending", "testing"], limit=6
+            )
+            for idea in open_ideas:
+                meta = idea.get("meta") or {}
+                parts = [f"[未完成方向] {idea.get('text') or ''}"]
+                if meta.get("verify_method"):
+                    parts.append(f"验证方式={meta['verify_method']}")
+                if meta.get("expected_evidence"):
+                    parts.append(f"判据={meta['expected_evidence']}")
+                lines.append("；".join(parts))
+        except Exception:  # noqa: BLE001 - 账本不可用时退化为不 pin（压缩仍然生效）
+            logger.debug("账本 pin 查询失败 challenge=%s", challenge_id, exc_info=True)
+            return []
+        return lines[:24]
+
+    # ------------------------------------------------------------------
+    # v12：压缩 pin（账本事实原文保留）
+    # ------------------------------------------------------------------
+    @staticmethod
+    async def _pins(provider: Any) -> list[str]:
+        """安全地取 pin 行（provider 失败不能让压缩整体失败）。"""
+        if provider is None:
+            return []
+        try:
+            value = provider()
+            if asyncio.iscoroutine(value):
+                value = await value
+            return [str(line) for line in (value or []) if str(line).strip()]
+        except Exception:  # noqa: BLE001
+            logger.debug("压缩 pin 构造失败", exc_info=True)
+            return []
+
+    async def _ledger_pins(self, challenge_id: str | None) -> list[str]:
+        """压缩时必须按原文保留的账本行：已确认事实 / 已排除路径 / 未完成方向契约。
+
+        为什么必须 pin：摘要模型会把"参数走预编译、无回显"压成"注入疑似不可用"，
+        精度一旦丢了，后续轮次就会重新试一遍——这正是"压缩后重复侦察"的根因。
+        """
+        if not challenge_id or not self.config.state_v2.enabled:
+            return []
+        lines: list[str] = []
+        try:
+            facts = await self.repos.memories.list(
+                challenge_id, kinds=["fact", "evidence"], limit=12
+            )
+            for memory in facts:
+                tag = "推断" if str(memory.get("confidence") or "") == "inferred" else "观测"
+                line = f"[{tag}] {memory.get('summary') or ''}"
+                evidence = str(memory.get("evidence") or "").strip()
+                if evidence:
+                    line += f"（证据：{evidence[:160]}）"
+                lines.append(line)
+            failures = await self.repos.memories.list(challenge_id, kinds=["failure"], limit=6)
+            lines.extend(f"[已排除] {m.get('summary') or ''}" for m in failures)
+            open_ideas = await self.repos.ideas.list(
+                challenge_id, statuses=["pending", "testing"], limit=6
+            )
+            for idea in open_ideas:
+                meta = idea.get("meta") or {}
+                parts = [f"[未完成方向] {idea.get('text') or ''}"]
+                if meta.get("verify_method"):
+                    parts.append(f"验证方式={meta['verify_method']}")
+                if meta.get("expected_evidence"):
+                    parts.append(f"判据={meta['expected_evidence']}")
+                lines.append("；".join(parts))
+        except Exception:  # noqa: BLE001 - 账本不可用时退化为不 pin（压缩仍然生效）
+            logger.debug("账本 pin 查询失败 challenge=%s", challenge_id, exc_info=True)
+            return []
+        return lines[:24]
+
+    # ------------------------------------------------------------------
     # 模型调用（含上下文溢出压缩重试）
     # ------------------------------------------------------------------
     async def _call_model(
@@ -736,6 +979,8 @@ class AgentRunner:
         ledger: IntentLedger,
         counters: dict[str, Any],
         interrupt_event: asyncio.Event | None = None,
+        cancel_event: asyncio.Event | None = None,
+        pins_provider: Any = None,
     ) -> tuple[ModelResponse, list[ChatMessage]]:
         """调模型；上下文超限时压缩历史后重试。"""
         compressions = int(counters.get("compressions", 0))
@@ -750,6 +995,7 @@ class AgentRunner:
                     ledger=ledger,
                     summary=summary,
                     note=f"（第 {compressions} 次预压缩，原估算 {context_stats(messages)['estimatedTokens']} tokens）",
+                    pins=await self._pins(pins_provider),
                 )
                 await emit(
                     "progress",
@@ -769,28 +1015,45 @@ class AgentRunner:
             async def _on_reasoning(delta: str) -> None:
                 await emit(EventType.THINKING_STREAM_DELTA, {"delta": delta})
 
+            evt_task: asyncio.Task[Any] | None = None
+            cancel_task: asyncio.Task[Any] | None = None
             try:
                 chat_task = asyncio.create_task(
                     self.model.chat(
                         messages, schemas, on_delta=_on_delta, on_reasoning=_on_reasoning
                     )
                 )
+                waiters: set[asyncio.Task[Any]] = {chat_task}
                 if interrupt_event is not None:
                     # 「中断并继续」竞速：用户发消息 → 取消当前推理/流式输出，
                     # 抛 _RoundInterrupted 让主循环注入引导消息后续跑。
                     evt_task = asyncio.create_task(interrupt_event.wait())
+                    waiters.add(evt_task)
+                if cancel_event is not None:
+                    # 强停竞速：LLM 流式生成期间同样必须立即响应停止请求，
+                    # 否则要等模型自然返回（timeout 可达 600s）才走到主循环检查点。
+                    cancel_task = asyncio.create_task(cancel_event.wait())
+                    waiters.add(cancel_task)
+
+                if len(waiters) > 1:
                     done, _pending = await asyncio.wait(
-                        {chat_task, evt_task}, return_when=asyncio.FIRST_COMPLETED
+                        waiters, return_when=asyncio.FIRST_COMPLETED
                     )
-                    if chat_task not in done:
-                        evt_task.cancel()
+                    # 停止优先于中断：已请求停止时不再续跑引导消息。
+                    if cancel_task is not None and cancel_task in done:
                         chat_task.cancel()
                         try:
                             await chat_task
-                        except BaseException:  # noqa: BLE001 - 取消中再抛一律吞掉
+                        except BaseException:  # noqa: BLE001 - 取消中的异常一律吞掉
+                            pass
+                        raise asyncio.CancelledError()
+                    if evt_task is not None and evt_task in done:
+                        chat_task.cancel()
+                        try:
+                            await chat_task
+                        except BaseException:  # noqa: BLE001
                             pass
                         raise _RoundInterrupted()
-                    evt_task.cancel()
                     response = chat_task.result()
                 else:
                     response = await chat_task
@@ -809,6 +1072,7 @@ class AgentRunner:
                     ledger=ledger,
                     summary=summary,
                     note=f"（通道报告上下文超限，第 {compressions} 次压缩；压缩前 {before} tokens）",
+                    pins=await self._pins(pins_provider),
                 )
                 counters["compressions"] = compressions
                 await emit(
@@ -819,10 +1083,100 @@ class AgentRunner:
                         "stats": context_stats(messages),
                     },
                 )
+            finally:
+                for waiter in (evt_task, cancel_task):
+                    if waiter is not None and not waiter.done():
+                        waiter.cancel()
 
     # ------------------------------------------------------------------
     # 工具调用处理
     # ------------------------------------------------------------------
+    async def _drain_readonly_batch(
+        self,
+        batch: list[ToolCall],
+        *,
+        ctx: ToolContext,
+        allowed_names: set[str],
+        emit: EmitFn,
+        counters: dict[str, Any],
+        messages: list[ChatMessage],
+        conversation_id: str,
+        trace: list[dict[str, Any]],
+        iteration: int,
+    ) -> None:
+        """并发执行攒下的只读调用，并按**发起顺序**回填（清空 batch）。
+
+        顺序必须与 ``response.tool_calls`` 一致：``tool_call_id`` 是模型关联结果与调用的唯一
+        依据，乱序回填会让模型张冠李戴（把 A 的输出当成 B 的）。
+        """
+        if not batch:
+            return
+        pending = list(batch)
+        batch.clear()
+        if len(pending) == 1:
+            results: list[Any] = [
+                await self._handle_tool_call(
+                    pending[0],
+                    ctx=ctx,
+                    allowed_names=allowed_names,
+                    emit=emit,
+                    counters=counters,
+                )
+            ]
+        else:
+            results = list(
+                await asyncio.gather(
+                    *(
+                        self._handle_tool_call(
+                            call,
+                            ctx=ctx,
+                            allowed_names=allowed_names,
+                            emit=emit,
+                            counters=counters,
+                        )
+                        for call in pending
+                    ),
+                    return_exceptions=True,
+                )
+            )
+        for call, item in zip(pending, results, strict=True):
+            if isinstance(item, BaseException):
+                logger.warning("只读工具并发执行异常：%s", call.name, exc_info=item)
+                content, is_error = (
+                    soft_failure(
+                        f"工具执行异常：{type(item).__name__}: {item}",
+                        tool=call.name,
+                        hint="可重试或改用等价工具。",
+                    ),
+                    True,
+                )
+                execution_id = None
+            else:
+                content, is_error, execution_id, _persisted = item
+            tool_message = ChatMessage.tool(call.id, content, name=call.name)
+            messages.append(tool_message)
+            await self._save_message(conversation_id, tool_message, emit)
+            trace.append(
+                {
+                    "ts": time.time(),
+                    "iteration": iteration,
+                    "type": "tool_result",
+                    "tool": call.name,
+                    "arguments": call.arguments,
+                    "isError": is_error,
+                    "executionId": execution_id,
+                    "content": content[:2000],
+                }
+            )
+
+    def _parallel_readonly(self, tool_call: ToolCall) -> bool:
+        """该调用能否与其他只读调用并发（写类/审查类/子进程类一律串行）。"""
+        if not bool(getattr(self.config.agent, "parallel_readonly_tools", True)):
+            return False
+        if int(getattr(self.config.agent, "max_concurrent_tools", 1) or 1) <= 1:
+            return False
+        return tool_call.name in PARALLEL_READONLY_TOOLS
+
     async def _handle_tool_call(
         self,
         tool_call: ToolCall,

@@ -516,7 +516,10 @@
 
   function ensureHost() {
     if (view.host && view.host.isConnected) return;
+    if (!view.inner) return;
     var made = makeAgentCard();
+    // 追加到末尾即可：正常发送路径已先落用户气泡，恢复路径的历史也以助手卡收尾。
+    // 不能按"最后一条用户消息"插入——恢复运行中任务时会插进已有助手回复之前。
     view.inner.appendChild(made.card);
     view.host = made.blocks;
     view.bodyEl = made.body;
@@ -1566,6 +1569,9 @@
     view.userScrolledUp = false;
     var empty = view.inner && view.inner.querySelector('.empty-state');
     if (empty) empty.remove();
+    // 新一轮必须换一张新的助手卡。复用上一轮的 view.host 会把本轮回复
+    // 写进旧卡（视觉上跑到新用户消息上方），还会把旧回复状态改回"思考中"。
+    resetView();
     ensureHost();
     setAgentState('思考中', 'thinking');
     autoScroll(true);

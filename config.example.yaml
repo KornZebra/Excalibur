@@ -10,8 +10,8 @@ server:
 
 ai:
   default_channel: main
-  # 通道顺序即 failover 顺序；第一个可用通道失败后按序切换。
-  channel_order: [main, fallback]
+  # 默认只提供一个示例模型；需要 failover 时再追加通道并在此写入顺序。
+  channel_order: []
   channels:
     main:
       name: Main
@@ -27,14 +27,6 @@ ai:
       max_retries: 3
       # reasoning_effort: "medium"              # 支持 reasoning 的模型可开启
       # extra_body: { "thinking": { "type": "enabled" } }
-    fallback:  # 可选 failover 通道，结构同上；不需要时可整段删除
-      name: Fallback
-      provider: openai_compatible
-      base_url: "${CTF_AGENT_FALLBACK_BASE_URL:-https://api.deepseek.com/v1}"
-      api_key: ""                              # 同上；不需要 failover 通道时整段删除即可
-      model: "deepseek-chat"
-      max_total_tokens: 120000
-      max_completion_tokens: 8192
 
 agent:
   max_iterations: 500              # 单轮 ReAct 上限（CTF 题目无需 12000 级）
@@ -42,8 +34,9 @@ agent:
   tool_timeout_seconds: 900        # 单工具硬超时
   tool_wait_timeout_seconds: 120   # 模型侧等待上限，超时返 execution_id
   no_output_timeout_seconds: 300   # 连续无输出终止（防交互式挂死）
-  max_concurrent_tools: 8
-  max_tool_result_bytes: 12000     # 单条工具结果超过则全文落盘
+  max_concurrent_tools: 8          # 同时在跑的工具执行上限（含只读并发）
+  max_tool_result_bytes: 30000     # 单条工具结果超过则全文落盘（read_file 分页取回）
+  parallel_readonly_tools: true    # 同一轮连续只读工具并发（写账本类仍串行）
   workspace_root: "workspace"
   max_history_messages: 120        # 历史消息 reduction 阈值
   tool_search_enabled: false       # true=仅暴露核心工具+tool_search 动态解锁
@@ -101,7 +94,7 @@ multi_agent:
   enabled: true
   default_orchestration: deep      # deep | plan_execute（CTF 场景建议 deep）
   max_concurrent_sub_agents: 4
-  mode: roles                      # roles=v1 deep 编排（交互对话，行为与 v1 完全一致）
+  mode: roles                      # roles=v1 deep 编排（交互对话，默认入口）
                                    # blackboard=v2 自主解题：无编排者 LLM，调度由
                                    # Dispatcher（确定性代码）负责，模型只做 Worker
 
@@ -116,7 +109,13 @@ state_v2:
     budget_tokens: 3000            # 状态块硬预算（超预算按 note→evidence→旧 pending 丢弃）
     idea_top: 6                    # 渲染的 Idea 条数
     memory_top: 6                  # 渲染的 Memory 条数
-    handoff_max_chars: 900         # 交接包预压缩上限
+    handoff_max_chars: 2400        # 交接包预压缩上限（含契约/经验/方法论注入）
+    diversify_memories: true       # Memory 按"来源方向"轮转取样（避免同方向琐碎结论挤掉其他方向）
+  # ---- v12 意图契约（关闭后退回"只存 text"的旧行为）----
+  intent_contract: true            # 结构化契约 + 确定性去重
+  intent_contract_strict: true     # 缺 hypothesis/verify_method/expected_evidence 直接拒绝
+  dedupe_threshold: 0.85           # 相似度 ≥ 该值且同资产 → 不再新建（判为同一方向）
+  dedupe_review_threshold: 0.6     # 相似度落在 [0.6, 0.85) → 允许新建但强制记复核血缘
 
 solver:
   soft_timeout_minutes: 20         # 无新 Memory 的软超时（先提醒，宽限一轮再停）
@@ -125,20 +124,42 @@ solver:
   conclude_budget_tokens: 2000     # 双阶段收尾调用的预算
   max_conclude_iterations: 2       # 收尾阶段最多迭代
   two_phase_conclude: true         # 失败即产出：强制收尾至少沉淀一条 Memory
+  # ---- v12 终态语义与预算结算（任一开关设为 false 即完全退回旧行为）----
+  terminal_states_v2: true         # exhausted/blocked/stopped 终态 + 终止门要求"连续无新认知"
+  retry_max_attempts: 2            # 单条方向的尝试上限（含首次）：掐断后最多再派 1 次
+  retry_backoff_seconds: 120       # blocked（外部故障）重投前的退避窗
+  settlement_v2: true              # 预算命中先"结算"（写回结论）而不是直接判失败
+  settlement_turns: 8              # 结算阶段允许的轮数（工具收缩为账本+只读）
 
 dispatcher:
-  interval_seconds: 10             # 控制回路轮询间隔
+  interval_seconds: 10             # 控制回路**兜底**轮询间隔（有事件时立即醒）
   stability_window_seconds: 60     # 两次 spawn 的最小间隔（稳定性优先）
   max_concurrent_solvers: 4        # 并发硬上限（由 Dispatcher 强制，与模型行为无关）
+  trigger_on_solver_done: true     # Solver 一结束就唤醒控制回路（不再空转一个 interval）
+  debounce_ms: 600                 # 唤醒后的合并窗口：多个 Solver 同时结束只决策一次
+  rules_v2: true                   # R1c 深度优先 / R1d 同资产限流 / R6 续派重投 / R7 必产地板
+  asset_parallel_limit: 2          # 同一资产上允许同时在跑的方向数
+  ledger_wake_min_seconds: 3       # 账本写出新结论即唤醒控制回路的最小间隔（0=关闭）
+  # ---- v15 跨题经验自举 ----
+  lesson_reuse: true               # 结束提炼经验 / 开局按题型严格匹配后注入
+  lesson_top: 3                    # 单次 bootstrap 最多注入几条经验
+  lesson_match_threshold: 0.3      # 题型指纹覆盖率阈值（低于此值宁可不给）
+  floor_max_attempts: 2            # R7 必产地板按题最多触发次数（防 reason 空转）
 
 termination:
   default_time_budget_minutes: 120 # 挑战默认时间预算
   min_advances_before_exhausted: 1 # 至少完成过 1 次正向推进（explore/reason）才可能判定"图静止"
+  settled_confirmations: 2         # 认知指纹连续 N 次不变才判 EXHAUSTED
+  quantified_goal: true            # 多 flag 题目拿够目标数才判 SUCCESS（单 flag 题不受影响）
+  settled_confirmations: 2         # v12：认知指纹连续 N 次不变才允许 EXHAUSTED
 
 observer:
   enabled: true
   cooldown_per_solver_minutes: 30  # 同一 Solver 的提醒限频
   max_reminders_per_solver: 2
+  steer_actions: true              # 把"提醒"升级为可执行的方向修正（system 级）
+  steer_max_per_solver: 3          # 每个 Solver 最多被纠偏几次
+  disproof_similarity_threshold: 0.62 # D5：别人的 failure 与本方向相似度 ≥ 此值 → 前提被推翻
   repeat_tool_threshold: 3         # D1：同一工具+参数连续 N 次 → 原地打转
   no_progress_minutes: 8           # D2：N 分钟无 memory_write/idea_transition → 漂移
   failure_similarity_threshold: 0.6 # D3：与已有 failure 相似度阈值 → 重复踩坑
@@ -155,12 +176,15 @@ blackboard:
   search_limit: 20
 
 knowledge:
-  enabled: true                   # 本地 BM25 技巧库（语料：skills/**.md），零外部依赖
-  corpus_dir: "skills"
+  enabled: true                   # 本地 BM25 技巧库（语料：skills/**.md），零外部依赖、零网络
+  corpus_dir: "skills"            # 语料目录：按 <主题>/SKILL.md 组织，标题取首个一级标题
   index_path: "data/knowledge.jsonl"
-  top_k: 5
+  top_k: 5                        # search_knowledge_base 工具默认返回条数
   chunk_size: 800
   chunk_overlap: 120
+  bootstrap_inject: true          # 开局预注入最相关片段（省掉"先检索一次"的往返）
+  bootstrap_top: 2                # 预注入条数（多则挤占交接包预算）
+  bootstrap_max_chars: 1200       # 预注入内容字符上限
 
 vision:
   enabled: false                   # analyze_image 视觉旁路（需一个 VL 模型通道）

@@ -30,17 +30,23 @@ __all__ = [
     "D1_REPEAT_TOOL",
     "D2_NO_PROGRESS",
     "D3_REPEAT_FAILURE",
+    "D5_IDEA_DISPROVED",
     "Observation",
     "ObserverDetector",
+    "containment_ratio",
+    "disproof_observation",
     "fingerprint",
     "normalize_arguments",
     "normalize_text",
+    "semantic_overlap",
     "similarity",
 ]
 
 D1_REPEAT_TOOL = "D1"
 D2_NO_PROGRESS = "D2"
 D3_REPEAT_FAILURE = "D3"
+#: v13：账本里出现了与本 Solver 方向高度相似的排除结论（别人的 failure 否定了这条路）
+D5_IDEA_DISPROVED = "D5"
 
 #: 归一化参数时忽略的易变字段（每次都不同，不应算作"同一条命令"）
 VOLATILE_KEYS = frozenset({"timestamp", "ts", "nonce", "request_id", "requestId", "call_id", "id"})
@@ -90,14 +96,44 @@ def similarity(left: str, right: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+def containment_ratio(left: str, right: str, *, n: int = 2) -> float:
+    """较短一方的字符 n-gram 被另一方覆盖的比例（0~1）。
+
+    为什么需要它：SequenceMatcher 对"同一句话 + 后半段追加解释"很敏感（长的一方
+    拖低分母），而"方向被完整写进了一条更长的失败结论"恰恰是 D5 要识别的情形。
+    containment 以**较短方**为分母，对这种"包含关系"更稳；无关文本仍接近 0。
+    """
+    a, b = normalize_text(left), normalize_text(right)
+    if len(a) < n or len(b) < n:
+        return 0.0
+    grams_a = {a[i : i + n] for i in range(len(a) - n + 1)}
+    grams_b = {b[i : i + n] for i in range(len(b) - n + 1)}
+    if not grams_a or not grams_b:
+        return 0.0
+    return len(grams_a & grams_b) / min(len(grams_a), len(grams_b))
+
+
+def semantic_overlap(left: str, right: str) -> float:
+    """两种判据取大：语义相近（sim）或被完整覆盖（containment）。"""
+    return max(similarity(left, right), containment_ratio(left, right))
+
+
 @dataclass(frozen=True)
 class Observation:
-    """一条检测结论（是否真的提醒由调用方 + 限频器决定）。"""
+    """一条检测结论（是否真的提醒由调用方 + 限频器决定）。
+
+    ``reason`` 说明"哪里不对"，``action``（v13）说明"接下来必须怎么改"。
+    只有 ``action`` 非空且开关打开时，才会升级为 **方向修正**（system 级注入）——
+    单纯提醒是"可以忽略的参考信息"，方向修正是"本轮必须改变做法"，两者措辞与
+    通道都不同：前者走 [Observer 提醒]，后者走 [方向修正]。
+    """
 
     solver_run_id: str
     rule: str
     reason: str
     detail: str = ""
+    #: v13：可执行的方向修正（空 = 只提醒，不改变做法）
+    action: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,7 +141,37 @@ class Observation:
             "rule": self.rule,
             "reason": self.reason,
             "detail": self.detail,
+            "action": self.action,
         }
+
+
+def disproof_observation(
+    solver_run_id: str,
+    *,
+    idea_text: str,
+    failure_summary: str,
+    score: float,
+) -> Observation:
+    """D5：账本新增的 failure 与本 Solver 的方向高度相似 → 该前提已被别人否定。
+
+    与 D3 的区别：D3 是"我自己又踩了一遍同样的坑"，D5 是"别人已经把这个方向
+    排除了，我还在沿着它做"——后者是 4 个 Solver 并行时最贵的浪费。
+    """
+    return Observation(
+        solver_run_id=solver_run_id,
+        rule=D5_IDEA_DISPROVED,
+        reason=(
+            f"账本里新增的排除结论与你的方向相似度 {score:.2f}：「{failure_summary[:80]}」，"
+            f"而你正在做的是「{idea_text[:60]}」。"
+        ),
+        detail=f"similarity={score:.2f}",
+        action=(
+            "先读那条 failure 的完整内容（blackboard_query kind=failure），确认它排除的**具体条件**；"
+            "若你的假设与它完全相同 → 立即 idea_transition(status=failed) 收尾，不要重跑一遍；"
+            "若你的假设在某个维度上不同（不同编码/不同注入点/不同前置）→ 用一句话说明差异，"
+            "只验证那个差异点，不要重复已被排除的部分。"
+        ),
+    )
 
 
 @dataclass
@@ -178,6 +244,13 @@ class ObserverDetector:
             rule=D1_REPEAT_TOOL,
             reason=reason,
             detail=f"tool={tool} args={normalize_arguments(arguments)[:120]}",
+            action=(
+                f"同一条命令（{tool}）已连续执行 {window.repeat_count} 次且结果相同，本轮**禁止**再执行参数等价的调用。"
+                "必须换一个维度推进，按顺序尝试：① 换编码/变体（大小写、URL 编码、Unicode、双重编码）；"
+                "② 换注入点或参数位置（header/cookie/body/filename/排序字段）；"
+                "③ 换验证方式（回显长度、时间盲注、错误页差异）；"
+                "④ 若三条都不成立，立刻 idea_transition(status=failed) 写清已排除的路径并结束本任务。"
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -213,6 +286,11 @@ class ObserverDetector:
                 "请立即把当前确定的事实或排除的路径落账本，不要继续空转。"
             ),
             detail=f"idleSeconds={int(idle_seconds)}",
+            action=(
+                f"已连续 {int(idle_seconds // 60)} 分钟没有任何账本产出。先停下来写账本，再继续动作："
+                "把当前**唯一确定**的结论用 memory_write 落账（看到的事实 → fact；排除的路径 → failure）；"
+                "如果这一轮毫无确定结论，就说明方向本身有问题——idea_transition(status=failed) 写明原因并结束。"
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -249,6 +327,11 @@ class ObserverDetector:
                 f"「{best[1][:80]}」。这条坑已经踩过，请换方向或收尾。"
             ),
             detail=f"similarity={best[0]:.2f} tool={tool}",
+            action=(
+                f"账本里已有一条高度相似（{best[0]:.2f}）的排除结论：「{best[1][:80]}」。"
+                "本轮**禁止**再用等价方法重试同一路径；要么换一个与该排除结论不冲突的新假设"
+                "（用 idea_upsert 声明后再做），要么直接 idea_transition(status=failed) 收尾。"
+            ),
         )
 
     # ------------------------------------------------------------------

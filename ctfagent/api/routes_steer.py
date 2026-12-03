@@ -74,7 +74,7 @@ class ConversationMessageRequest(BaseModel):
     )
     interrupt: bool | None = Field(
         default=None,
-        description="运行中发送时是否强制中断当前轮并注入本消息（缺省 = 中断并继续）",
+        description="运行中发送时是否强制中断当前轮并注入本消息（缺省 = 不打断，排队等安全点）",
     )
     model: str | None = Field(
         default=None, description="本次任务使用的模型通道 key；缺省用会话绑定的模型"
@@ -117,9 +117,10 @@ async def send_conversation_message(
             )
             item = SteerItem(id=saved["id"], text=text)
             queue_length = await coordinator.enqueue(conversation_id, item)
-            # 中断并继续（缺省开启）：掐断当前推理/工具执行，主循环安全点注入本消息后续跑。
-            # payload.interrupt=False 时保持旧行为（排队等当前轮自然结束）。
-            interrupt = True if payload.interrupt is None else bool(payload.interrupt)
+            # 缺省不打断：消息留在 FIFO 队列，当前轮结束后在安全点注入（前端语义）。
+            # 显式 interrupt=true 时才走「中断并继续」：掐断当前推理/工具执行，
+            # 主循环安全点注入本消息后续跑。
+            interrupt = False if payload.interrupt is None else bool(payload.interrupt)
             if interrupt:
                 coordinator.request_interrupt(conversation_id)
                 runtime.cancel_running_tools(session.run_id)

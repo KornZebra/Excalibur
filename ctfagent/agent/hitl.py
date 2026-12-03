@@ -52,6 +52,8 @@ class HITLRequest:
     agent_id: str = "ctf-agent"
     timeout_seconds: int = 120
     created_at: float = field(default_factory=time.time)
+    #: 强停竞速用：与运行句柄共享的取消事件（普通审批为 None）
+    cancel_event: asyncio.Event | None = None
 
     @property
     def timeout_at_ms(self) -> int:
@@ -316,6 +318,7 @@ class HITLManager:
             conversation_id=ctx.conversation_id,
             agent_id=ctx.agent_id,
             timeout_seconds=int(self.config.timeout_seconds),
+            cancel_event=ctx.cancel_event,
         )
         self._requests[request.id] = request
         await ctx.notify("hitl_request", request.to_event())
@@ -490,26 +493,51 @@ class HITLManager:
     # ------------------------------------------------------------------
     async def _await_decision(self, request: HITLRequest) -> HITLDecision:
         timeout = max(1, request.timeout_seconds)
+        cancel_event = request.cancel_event
+        cancel_task: asyncio.Task[Any] | None = None
+        review: asyncio.Future[Any] | None = None
         try:
             if self.approver is not None:
-                return await asyncio.wait_for(self.approver(request), timeout=timeout)
-            loop = asyncio.get_running_loop()
-            future: asyncio.Future[HITLDecision] = loop.create_future()
-            self._pending[request.id] = future
-            return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
-        except TimeoutError:
+                review = asyncio.create_task(self.approver(request))
+            else:
+                loop = asyncio.get_running_loop()
+                future: asyncio.Future[HITLDecision] = loop.create_future()
+                self._pending[request.id] = future
+                # shield：审批回调只由 resolve() 完成，不随本函数退出而被打断
+                review = asyncio.shield(future)
+
+            waiters: set[asyncio.Future[Any]] = {review}
+            if cancel_event is not None:
+                # 强停竞速：审批阶段不再干等 timeout 秒，取消信号一到立即拒绝放行。
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                waiters.add(cancel_task)
+            done, _pending = await asyncio.wait(
+                waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if cancel_task is not None and cancel_task in done:
+                self._pending.pop(request.id, None)
+                return HITLDecision(approved=False, reason="运行已停止，工具调用一并取消", auto=True)
+            if review in done:
+                return review.result()
+            self._pending.pop(request.id, None)
             return HITLDecision(
                 approved=False,
                 reason=f"审批超时（{timeout}s 内无响应）自动拒绝",
                 auto=True,
             )
         except asyncio.CancelledError:
+            self._pending.pop(request.id, None)
             return HITLDecision(approved=False, reason="运行被取消，工具调用一并取消", auto=True)
         except Exception as exc:  # noqa: BLE001 - 审批通道异常必须 fail-closed
+            self._pending.pop(request.id, None)
             logger.warning("审批通道异常，按拒绝处理：%s", exc)
             return HITLDecision(
                 approved=False, reason=f"审批通道异常（{type(exc).__name__}），按拒绝处理", auto=True
             )
+        finally:
+            for task in (cancel_task, review):
+                if task is not None and not task.done():
+                    task.cancel()
 
     # ------------------------------------------------------------------
     # Web 端回填

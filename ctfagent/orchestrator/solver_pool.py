@@ -33,9 +33,20 @@ from typing import TYPE_CHECKING, Any
 
 from ..config import AppConfig
 from ..events import EventType
-from ..observer.detector import Observation, ObserverDetector
+from ..observer.detector import (
+    Observation,
+    ObserverDetector,
+    disproof_observation,
+    semantic_overlap,
+)
 from ..observer.judge import ObserverJudge
-from ..state.ideas import ALLOWED_TRANSITIONS, IdeaService, IdeaStatus, coerce_status
+from ..state.ideas import (
+    ALLOWED_TRANSITIONS,
+    IdeaService,
+    IdeaStatus,
+    coerce_status,
+    status_for_outcome,
+)
 from ..state.memory import MemoryService
 from ..state.renderer import RenderInputs, render_delta, render_worker_context
 
@@ -58,7 +69,18 @@ def delta_due(
     return steps_since >= cfg_steps or elapsed_seconds >= cfg_seconds
 
 #: 账本工具名（Solver 工具集包含其中任意一个才启用 conclude）
-LEDGER_TOOLS: tuple[str, ...] = ("idea_upsert", "idea_transition", "memory_write", "blackboard_query")
+LEDGER_TOOLS: tuple[str, ...] = (
+    "idea_upsert",
+    "idea_transition",
+    "memory_write",
+    "blackboard_query",
+    # v11：过程痕迹 / 持久 todo / 资产覆盖度（均为本地账本操作，无命令执行面）
+    "trace_note",
+    "trace_search",
+    "todo_upsert",
+    "todo_query",
+    "coverage_query",
+)
 
 #: 收尾阶段额外允许的只读工具（让模型能在收尾前快速复核）
 CONCLUDE_EXTRA_TOOLS: tuple[str, ...] = ("read_file", "grep", "bash_readonly")
@@ -67,12 +89,82 @@ CONCLUDE_INSTRUCTION = """\
 【收尾阶段】本次任务即将结束（原因：{reason}）。
 
 现在只做两件事，不要开展新方向：
-1. 用 idea_transition 收尾你认领的 Idea：走通 → verified；没走通 → failed 并在
-   evidence_summary 里写清**已排除的路径**（这是给后续 Solver 的关键情报）。
+1. 用 idea_transition 收尾你认领的 Idea：走通 → verified；确认此路不通 → failed 并在
+   evidence_summary 里写清**已排除的路径**（这是给后续 Solver 的关键情报）；
+   只是被预算/超时掐断、还有下文 → exhausted；外部故障 → blocked。
 2. 用 memory_write 沉淀一条本次任务**唯一确定**的结论：成功 → fact；受阻 → failure。
 
 如果没有确定结论，也必须写一条 failure，写明"试了什么、结果如何、为什么放弃"。
 """
+
+#: v12：按结束原因分流的收尾词（对齐 ARTEX ``wrapup.go`` 的 ``PromptByReason``）。
+#: 只写"这一次为什么结束、现在该干什么"，避免模型把"本轮到点"误读成"整题结束"。
+CONCLUDE_BY_KIND: dict[str, str] = {
+    # 步数/单次墙钟耗尽：这只是本轮预算，不是整题结束
+    "steps": """\
+【收尾阶段】本次任务预算已用尽（原因：{reason}）。
+
+这只代表**本轮**结束，不代表整道题结束——之后会有人接着这个方向继续。
+现在只做三件事，不要开展新方向、不要重跑已经跑过的命令：
+1. 把已经确认但还没写回账本的结论**逐条**写回（memory_write）。
+2. 用 idea_transition 收尾你认领的 Idea：
+   - 已有定论且成立 → verified（写清如何验证成功）；
+   - 已确认此路不通 → failed（必须写清**已排除的路径**）；
+   - 只是被打断、还有下文 → exhausted（**不要写 failed**，那会把这条路线判死）。
+3. 最后一段纯文本写「做到哪一步 + 下一步该做什么」，这是下一轮唯一的接力棒。
+""",
+    # 软超时：强调不要再花时间做重活
+    "soft": """\
+【收尾阶段】本次任务已运行过久且长时间没有新产出（原因：{reason}）。
+
+不要再执行任何探测命令（重跑只会再得出同样的结论、再花一次钱）。
+现在只做两件事：
+1. 用 idea_transition 收尾你认领的 Idea：有定论 → verified/failed（failed 必须写清已排除的路径）；
+   没探完但仍有下文 → exhausted。
+2. 用 memory_write 写一条本次**唯一确定**的结论（成功 → fact；受阻 → failure）。
+""",
+    # 任务级到点：整场探索的结束，措辞必须与"本轮结束"区分
+    "task": """\
+【收尾阶段】整场挑战的时间预算已经到点（原因：{reason}）。
+
+注意：这是**整场探索的结束**，不是本次 run 的结束——不会再有人接着这条方向跑了，
+所以现在的写回就是这条路线留下的全部遗产。
+现在只做两件事，不要开展新方向、不要重跑命令：
+1. 用 idea_transition 收尾你认领的 Idea：有定论 → verified/failed（failed 写清已排除路径）；
+   没探完 → exhausted（会被如实记录为"未完成"，而不是"已排除"）。
+2. 用 memory_write 写一条最有价值的结论（已确认 → fact；走不通 → failure）。
+""",
+}
+
+#: 人工停止：只写回、不探测、不复盘
+CONCLUDE_STOPPED = """\
+【收尾阶段】本次任务被人工停止（原因：{reason}）。
+
+不要再执行任何命令，只做一件事：用 memory_write（必要时配合 idea_transition）把
+**已经确认的结论和当前进度**写回账本，让下次接手的人不必从头再来。
+写到哪算哪，不要编造没有验证过的结论。
+"""
+
+
+def conclude_kind(outcome: str, *, task_level: bool = False) -> str:
+    """结束原因 → 收尾词种类（纯函数，便于穷举单测）。"""
+    reason = (outcome or "").strip().lower()
+    if reason in {"cancelled", "stopped", "human_stop", "challenge_stopped"}:
+        return "stopped"
+    if task_level:
+        return "task"
+    if reason in {"soft_timeout_no_progress"}:
+        return "soft"
+    return "steps"
+
+
+def build_conclude_instruction(outcome: str, *, task_level: bool = False) -> str:
+    """按原因挑一条收尾词（未知原因回落到通用模板）。"""
+    kind = conclude_kind(outcome, task_level=task_level)
+    if kind == "stopped":
+        return CONCLUDE_STOPPED.format(reason=_reason_text(outcome))
+    template = CONCLUDE_BY_KIND.get(kind) or CONCLUDE_INSTRUCTION
+    return template.format(reason=_reason_text(outcome))
 
 #: 结束原因 → 人类可读的收尾说明
 REASON_TEXT: dict[str, str] = {
@@ -84,6 +176,8 @@ REASON_TEXT: dict[str, str] = {
     # 来自 v1 循环的结束状态（见 AgentRunner 的 status 取值）
     "runner_error": "运行期异常",
     "runner_max_iterations": "已达迭代上限",
+    # v12：两段式预算用尽（已进过结算阶段，结论已尽量写回）
+    "runner_exhausted": "预算用尽（含结算阶段），本轮按可续派归档",
 }
 
 #: 兜底 Memory 的总结模板（失败即产出：绝不允许空手而归）
@@ -95,6 +189,7 @@ FALLBACK_SUMMARY: dict[str, str] = {
     "error": "任务异常结束未产出结论：{idea}",
     "runner_error": "任务异常结束未产出结论：{idea}",
     "runner_max_iterations": "任务迭代耗尽未产出结论：{idea}",
+    "runner_exhausted": "任务预算用尽未产出结论：{idea}",
 }
 
 #: v1 循环状态 → Solver 状态（保持 solver_runs.status 的取值域稳定）
@@ -106,6 +201,8 @@ STATUS_MAP: dict[str, str] = {
     "cancelled": "cancelled",
     "max_iterations": "timeout",
     "timeout": "timeout",
+    # v12：预算用尽（走完结算）归到 timeout 域，语义由 outcome=runner_exhausted 承载
+    "exhausted": "timeout",
 }
 
 
@@ -345,6 +442,9 @@ class SolverRun:
         self.conclude_run_id: str = ""
         self.run_result: RunResult | None = None
         self.reminders: list[str] = []
+        #: v13：方向修正队列（system 级、必须执行；与"可忽略的提醒"分开走）
+        self.steers: list[str] = []
+        self._steer_count = 0
         self.record: dict[str, Any] | None = None
 
         self._status = "done"
@@ -385,6 +485,40 @@ class SolverRun:
                 await self.reminder_hook(clean, {"solverRunId": self.solver_run_id, "source": source})
             except Exception:  # noqa: BLE001 - 提醒失败不影响 Solver 执行
                 logger.debug("reminder_hook 调用失败", exc_info=True)
+
+    async def steer(self, text: str, *, source: str = "observer", rule: str = "") -> bool:
+        """注入一条**可执行的方向修正**（v13，system 级、下一轮安全点生效）。
+
+        与 :meth:`add_reminder` 的差别不只是措辞：
+        - 提醒是"参考信息"，模型可以继续原计划；纠偏是"本轮必须改变做法"；
+        - 纠偏有独立配额（``observer.steer_max_per_solver``），不占用提醒冷却额度；
+        - 纠偏**不改 Idea 状态**——方向是否死掉由模型自己用 ``idea_transition`` 判定，
+          控制面不替模型下结论。
+        """
+        clean = " ".join((text or "").split())
+        if not clean:
+            return False
+        limit = max(1, int(getattr(self.config.observer, "steer_max_per_solver", 3) or 3))
+        if self._steer_count >= limit:
+            logger.debug("方向修正已达上限（%s 次），丢弃：rule=%s", limit, rule)
+            return False
+        if clean in self.steers:
+            return False
+        self._steer_count += 1
+        self.steers.append(clean)
+        await self._emit(
+            EventType.EFFICIENCY_REMINDER,
+            {
+                "solverRunId": self.solver_run_id,
+                "rule": rule or "STEER",
+                "kind": "steer",
+                "reason": clean,
+                "action": clean,
+                "source": source,
+                "challengeId": self.spec.challenge_id,
+            },
+        )
+        return True
 
     async def _emit(self, event_type: str, data: dict[str, Any]) -> None:
         if self.emit is None:
@@ -480,6 +614,7 @@ class SolverRun:
                 if (self.observer_enabled or self.blackboard_refresh_enabled)
                 else None
             ),
+            **(await self._settlement_kwargs()),
         )
         self.run_result = result
         self.conversation_id = result.conversation_id
@@ -500,6 +635,44 @@ class SolverRun:
     # ------------------------------------------------------------------
     # 第二阶段：收尾
     # ------------------------------------------------------------------
+    async def _settlement_kwargs(self) -> dict[str, Any]:
+        """v12：把预算结算参数传给循环（关闭时返回空 dict，v1 行为不变）。
+
+        预算 = ``min(步数, 软墙钟, 任务剩余)``；命中后**不结束运行**，而是收缩工具集
+        再跑 ``settlement_turns`` 步，把已有结论写回账本。
+        """
+        cfg = self.config
+        if not (cfg.solver.settlement_v2 and cfg.state_v2.enabled):
+            return {}
+        turns = int(getattr(cfg.solver, "settlement_turns", 0) or 0)
+        if turns <= 0:
+            return {}
+        soft = float(cfg.solver.soft_timeout_minutes) * 60
+        hard = float(cfg.solver.hard_timeout_minutes) * 60
+        return {
+            "settlement_turns": turns,
+            "settlement_tool_names": self._conclude_tools(),
+            # 软墙钟略早于看门狗的停止阈值，保证结算期不会被超时判定打断
+            "settle_after_seconds": max(0.0, soft - 60.0) if soft > 0 else 0.0,
+            "hard_deadline_seconds": hard,
+            "task_remaining_seconds": await self._task_remaining_seconds(),
+        }
+
+    async def _task_remaining_seconds(self) -> float | None:
+        """任务 deadline 剩余秒数（无会话/无预算 → None，表示不夹逼）。"""
+        try:
+            session = await self.repos.challenge_sessions.get(self.spec.challenge_id)
+        except Exception:  # noqa: BLE001 - 读不到预算就不夹逼
+            return None
+        if not session or not session.get("startedAt"):
+            return None
+        budget = float(session.get("timeBudgetMinutes") or 0)
+        if budget <= 0:
+            return None
+        from ..state.clock import seconds_since
+
+        return max(0.0, budget * 60 - seconds_since(session["startedAt"]))
+
     @property
     def ledger_available(self) -> bool:
         return should_wrap(config=self.config, tool_names=self.spec.tool_names)
@@ -539,7 +712,10 @@ class SolverRun:
         )
 
         before = await self._ledger_memory_count()
-        instruction = CONCLUDE_INSTRUCTION.format(reason=_reason_text(reason))
+        remaining = await self._task_remaining_seconds()
+        instruction = build_conclude_instruction(
+            reason, task_level=(remaining is not None and remaining <= 0)
+        )
         if self.reminders:
             instruction += "\n【本轮收到的效率提醒】\n" + "\n".join(f"- {r}" for r in self.reminders)
 
@@ -576,7 +752,9 @@ class SolverRun:
 
         after = await self._ledger_memory_count()
         if after > before:
-            return ConcludeOutcome(attempted=True, produced=True)
+            # 有写回 → 不覆盖 Solver 的结论；但如果它忘了置状态，这里补一个可重派终态
+            finalized = await self._finalize_idea(reason, produced=True)
+            return ConcludeOutcome(attempted=True, produced=True, idea_finalized=finalized)
         return await self._fallback_conclude(reason, note="")
 
     async def _ledger_memory_count(self) -> int:
@@ -644,27 +822,53 @@ class SolverRun:
         return outcome
 
     async def _force_fail_idea(self, reason: str) -> str | None:
-        """把本 Solver 认领且仍未收敛的 Idea 置为 failed（失败即产出）。"""
+        """兼容入口（v11 语义）：兜底把未收敛的 Idea 收尾。
+
+        v12 起按结束原因分流（:func:`status_for_outcome`）：预算掐断 → ``exhausted``（可重派），
+        外部故障 → ``blocked``（可重投），人工停止 → ``stopped``——**不再一律判 failed**。
+        """
+        return await self._finalize_idea(reason, produced=False)
+
+    async def _finalize_idea(self, reason: str, *, produced: bool) -> str | None:
+        """把本 Solver 认领且仍停在 ``testing`` 的 Idea 收尾成确定性终态。
+
+        两个作用：
+
+        1. **失败即产出**：零写回时也要留下结论，不能让 Idea 悬空；
+        2. **防悬空**：模型收尾时忘了 ``idea_transition`` 的话，Idea 会永远停在 ``testing``，
+           而终止门要求 ``open_ideas`` 为空——那会一直等到时间预算耗尽才结束。
+
+        按原因分流：预算/超时 → ``exhausted``，故障 → ``blocked``，人工停止 → ``stopped``，
+        这三者都能被 Policy 重派（受 ``attempt/max_attempts`` 约束），所以"掐断"不再等于"丢路线"。
+        """
         if not self.spec.idea_id:
             return None
         idea = await self.repos.ideas.get(self.spec.idea_id)
         if idea is None:
             return None
         current = coerce_status(idea["status"])
-        if IdeaStatus.FAILED not in ALLOWED_TRANSITIONS[current]:
+        if current is not IdeaStatus.TESTING:
+            # 模型已自行收尾（verified/failed/exhausted/...）：尊重它的判断
             return None
+        target = status_for_outcome(reason)
+        if target not in ALLOWED_TRANSITIONS[current]:
+            target = IdeaStatus.EXHAUSTED
+        summary = (
+            f"系统兜底收尾（{_reason_text(reason)}）："
+            + ("本次有写回但未置状态，判为可续派" if produced else "Solver 未产出可复用的结论")
+        )
         try:
             result = await IdeaService(self.repos).transition(
                 self.spec.challenge_id,
                 self.spec.idea_id,
-                "failed",
-                evidence_summary=f"系统兜底：Solver 未产出结论（{_reason_text(reason)}）",
+                target,
+                evidence_summary=summary,
                 actor="system",
                 solver_run_id=self.solver_run_id,
             )
             return result.to_status.value
         except Exception:  # noqa: BLE001
-            logger.debug("兜底置 failed 失败（Idea %s）", self.spec.idea_id, exc_info=True)
+            logger.debug("兜底收尾失败（Idea %s）", self.spec.idea_id, exc_info=True)
             return None
 
     # ------------------------------------------------------------------
@@ -745,11 +949,10 @@ class SolverRun:
             if self.spec.idea_id:
                 from ..state.clock import iso_after
 
-                await self.repos.ideas.update_status(
+                # 只刷新租约，不改状态（改状态会绕过状态机并跳掉 attempt 计数）
+                await self.repos.ideas.touch_claim(
                     self.spec.idea_id,
-                    "testing",
                     claimed_by=self.solver_run_id,
-                    touch_transition=False,
                     claim_expires_at=iso_after(ttl / 60.0),
                 )
         except Exception:  # noqa: BLE001
@@ -855,6 +1058,16 @@ class SolverRun:
             if not confirmed:
                 return
         self.observer.mark_reminded(self.solver_run_id)
+        # v13：能给出"必须怎么做"时升级为方向修正（system 级），否则退回纯提醒
+        action = (observation.action or "").strip()
+        if action and bool(getattr(self.config.observer, "steer_actions", True)):
+            steered = await self.steer(
+                f"[{observation.rule}] {observation.reason}\n→ 必须执行：{action}",
+                source="observer",
+                rule=observation.rule,
+            )
+            if steered:
+                return
         await self.add_reminder(f"[Observer/{observation.rule}] {observation.reason}", source="observer")
         await self._emit(
             EventType.EFFICIENCY_REMINDER,
@@ -896,13 +1109,53 @@ class SolverRun:
         newest = str(fresh[0].get("createdAt") or "")
         if newest:
             self._bb_since = newest
+        # v13 D5：别人的 failure 可能已经否定了我这条路——必须在烧下一轮之前告诉模型
+        await self._check_disproof(fresh)
         return (
             "【黑板更新（其他 Solver 的新事实，可参考也可忽略）】\n"
             + render_delta(fresh, limit=3)
         )
 
+    async def _check_disproof(self, fresh: list[dict[str, Any]]) -> None:
+        """D5：账本新增的 failure 与本 Solver 的方向高度相似 → 前提已被推翻。"""
+        if self.observer is None:
+            return
+        idea_text = (self.spec.idea_text or "").strip()
+        if len(idea_text) < 8:
+            return
+        threshold = float(getattr(self.config.observer, "disproof_similarity_threshold", 0.7) or 0)
+        if threshold <= 0:
+            return
+        for memory in fresh or []:
+            if str(memory.get("kind") or "") != "failure":
+                continue
+            summary = str(memory.get("summary") or "")
+            score = semantic_overlap(idea_text, summary)
+            if score < threshold:
+                continue
+            await self._observer_remind(
+                disproof_observation(
+                    self.solver_run_id,
+                    idea_text=idea_text,
+                    failure_summary=summary,
+                    score=score,
+                )
+            )
+            return
+
     async def _dynamic_context(self) -> str:
-        """逐轮动态上下文：新提醒 + 运行中插入的 hint（只注入一次，只提醒不改任务）。"""
+        """逐轮动态上下文：方向修正（必须执行）+ 提醒/hint（可参考）+ 黑板增量。"""
+        blocks: list[str] = []
+        # v13：方向修正优先级最高，且措辞与"提醒"明确区分——模型对"可忽略"的信息会无视
+        if self.steers:
+            pending = list(dict.fromkeys(self.steers))
+            self.steers.clear()
+            blocks.append(
+                "【方向修正（系统规则触发，本轮必须执行）】\n"
+                + "\n".join(f"- {text}" for text in pending)
+                + "\n（这不是建议：如果确实做不到，就在账本里写明为什么做不到并收尾，"
+                "不要重复被禁止的做法。）"
+            )
         lines: list[str] = []
         if self.reminders:
             lines.extend(f"- {text}" for text in dict.fromkeys(self.reminders))
@@ -921,7 +1174,6 @@ class SolverRun:
                     continue
                 self._seen_hint_ids.add(memory_id)
                 lines.append(f"- [人类提示] {hint.get('summary') or ''}")
-        blocks: list[str] = []
         if lines:
             blocks.append("【Observer / 人类提醒（只提醒，不改变你被派发的任务）】\n" + "\n".join(lines))
         # M3：黑板增量（其他 Solver 的新事实）
@@ -943,13 +1195,34 @@ class SolverRun:
         )
         closed = await self.repos.ideas.list(
             self.spec.challenge_id,
-            statuses=["verified", "failed", "skipped"],
+            statuses=[
+                "verified",
+                "failed",
+                "skipped",
+                # v12：可重派终态也要让模型看到，否则它会重新声明同一方向
+                "exhausted",
+                "blocked",
+                "stopped",
+            ],
             limit=renderer_cfg.idea_top,
         )
         ideas = (open_ideas + closed)[: renderer_cfg.idea_top]
         memories = await MemoryService(self.repos).recent(
-            self.spec.challenge_id, limit=renderer_cfg.memory_top
+            self.spec.challenge_id,
+            limit=renderer_cfg.memory_top,
+            diversify=bool(getattr(renderer_cfg, "diversify_memories", True)),
         )
+        # v11：持久 todo 链与资产覆盖度（旧库未迁移时静默跳过，不影响 Worker 上下文）
+        try:
+            todos = await self.repos.challenge_todos.list(self.spec.challenge_id, limit=5)
+        except Exception:  # noqa: BLE001
+            logger.debug("持久 todo 读取失败", exc_info=True)
+            todos = []
+        try:
+            coverage = await self.repos.asset_index.coverage(self.spec.challenge_id, limit=5)
+        except Exception:  # noqa: BLE001
+            logger.debug("资产覆盖度读取失败", exc_info=True)
+            coverage = []
         session = await self.repos.challenge_sessions.get(self.spec.challenge_id)
         elapsed_minutes: float | None = None
         remaining: float | None = None
@@ -982,6 +1255,8 @@ class SolverRun:
                 own_idea_id=self.spec.idea_id,
                 own_solver_run_id=self.solver_run_id,
                 observer_reminders=list(self.reminders),
+                todos=todos,
+                asset_coverage=coverage,
                 elapsed_minutes=elapsed_minutes,
                 time_remaining_minutes=remaining,
             ),
@@ -1026,6 +1301,24 @@ class SolverPool:
         self._tasks: dict[str, asyncio.Task[SolverResult]] = {}
         self._results: dict[str, SolverResult] = {}
         self._seq = 0
+        #: v13：控制回路的唤醒事件（None ⇒ 纯轮询）。Solver 一结束就 set，
+        #: 让 Dispatcher 不必等满一个 interval 才发起下一轮决策。
+        self.wake_event: asyncio.Event | None = None
+
+    # ------------------------------------------------------------------
+    def attach_wake(self, event: asyncio.Event | None) -> None:
+        """绑定控制回路的唤醒事件（由 Dispatcher 在构造时调用；None 即解绑）。"""
+        self.wake_event = event
+
+    def _wake_dispatcher(self) -> None:
+        """唤醒控制回路（尽力而为，绝不抛异常：end-of-task 回调里抛会污染事件循环）。"""
+        event = self.wake_event
+        if event is None:
+            return
+        try:
+            event.set()
+        except Exception:  # noqa: BLE001
+            logger.debug("唤醒 Dispatcher 失败", exc_info=True)
 
     # ------------------------------------------------------------------
     def has_capacity(self) -> bool:
@@ -1085,6 +1378,9 @@ class SolverPool:
         """任务结束回调：登记结果并释放并发额度（绝不抛异常）。"""
         self._tasks.pop(key, None)
         self._runs.pop(key, None)
+        # v13：无论正常结束/取消/异常，都唤醒控制回路——那一刻"槽位 + 账本"都已变化，
+        # 继续等满 interval 只会平白空转一个轮询周期。
+        self._wake_dispatcher()
         try:
             result = task.result()
         except asyncio.CancelledError:
@@ -1149,8 +1445,10 @@ class SolverPool:
 
 
 __all__ = [
+    "CONCLUDE_BY_KIND",
     "CONCLUDE_EXTRA_TOOLS",
     "CONCLUDE_INSTRUCTION",
+    "CONCLUDE_STOPPED",
     "LEDGER_TOOLS",
     "ConcludeOutcome",
     "PoolFullError",
@@ -1159,6 +1457,8 @@ __all__ = [
     "SolverRun",
     "SolverSpec",
     "TimeoutDecision",
+    "build_conclude_instruction",
+    "conclude_kind",
     "evaluate_solver_timeouts",
     "should_wrap",
 ]

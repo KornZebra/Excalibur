@@ -8,7 +8,7 @@
         if verdict: await self.finish(...); return verdict
         action = self.policy.decide(state)            # 纯规则，零 LLM
         await self.execute(state, action)             # 派发/停止/等待
-        await asyncio.sleep(self.interval_seconds)
+        await self._idle()                            # 事件唤醒 / interval 兜底 / debounce 合并
 
 设计要点：
 
@@ -27,15 +27,19 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from ..config import AppConfig
 from ..events import EventType
 from ..state.clock import seconds_since
-from ..state.ideas import IdeaService
+from ..state.ideas import IdeaService, IdeaTransitionError
 from ..state.memory import MemoryService
 from ..storage.repos import new_id
+from .goal import goal_progress, parse_required_flags
+from .lessons import extract_lessons, match_lessons, render_lessons
 from .policy import (
+    RETRYABLE_STATUS_VALUES,
     ChallengeSnapshot,
     IdeaView,
     Policy,
@@ -44,9 +48,11 @@ from .policy import (
     SpawnExplore,
     SpawnReason,
     StopSolver,
+    TodoView,
     Wait,
+    dependency_blockers,
 )
-from .solver_pool import SolverPool, SolverSpec
+from .solver_pool import LEDGER_TOOLS, SolverPool, SolverSpec
 from .termination import TerminationEvaluator, TerminationVerdict, check_target_scope
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
@@ -60,25 +66,41 @@ EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 #: 从 v1 专项子代理提示词中抽取"专业方法"段落（复用方法段，不引入调度职责）
 _METHOD_HEADING = re.compile(r"^#{2,3}\s*.*(方法|方法论|思路|checklist|Checklist).*$", re.MULTILINE)
 
-#: 各类任务的交接包模板（短交接 + 状态块由渲染器提供其余上下文）
+#: 各类任务的交接包模板（短交接 + 状态块由渲染器提供其余上下文）。
+#: v12：explore 改为**契约回填**（假设/验证方式/成立判据/资产/前置/上次进度），
+#: 这样被掐断后重派能"接着上次的位置"继续，而不是从头重跑一遍侦察。
 HANDOFF_TEMPLATES: dict[str, str] = {
     "bootstrap": (
         "【bootstrap】对题目做开局侦察，只做三件事：\n"
         "1. 确认目标可达性与技术栈/入口点（记录可复现命令）；\n"
-        "2. 用 idea_upsert 声明 2~4 条**可验证**的方向假设（每条写清「如何验证」）；\n"
-        "3. 用 memory_write 记录已确认的事实（fact）。\n"
+        "2. 用 idea_upsert 声明 2~4 条**可验证**的方向假设，每条必须写全："
+        "text（一句话方向）、hypothesis（为什么相信它）、verify_method（怎么验证）、"
+        "expected_evidence（看到什么算成立）、asset（目标端点/主机/文件）；\n"
+        "3. 用 todo_upsert 写出按题持久的 2~4 步计划，用 depends_on 声明先后顺序"
+        "（todo:<todo id> / idea:<idea id> / fact:<关键词>）；\n"
+        "4. 用 memory_write 记录已确认的事实（fact）。\n"
         "不要尝试一次性解题；你的产出是「账本开局」。"
     ),
     "explore": (
-        "【explore】验证下面这一条方向（只做这一条）：\n"
-        "  Idea：{idea_text}\n"
+        "【explore】只做这一条方向（#{idea_id}），不要展开其它方向：\n"
+        "- 方向：{idea_text}\n"
+        "- 假设：{hypothesis}\n"
+        "- 验证方式：{verify_method}\n"
+        "- 成立判据：{expected_evidence}\n"
+        "- 目标资产：{asset}\n"
+        "- 前置依赖：{depends_on}{prior_block}\n"
         "先 idea_transition(status=testing) 认领，然后动手验证；结束时按收尾纪律收尾。"
+        "过程中发现但尚未升级为 fact 的观察，用 trace_note 留痕（其他 Solver 可检索）；"
+        "需要复用他人观察时用 trace_search，避免重复侦察。"
     ),
     "reason": (
         "【reason】对当前账本做一次归纳推理，不要重复执行已有命令：\n"
         "1. 读完全部 Idea 与 Memory（含 failure/hint）；\n"
-        "2. 若存在尚未被利用的事实组合，用 idea_upsert 产出 1~3 条新的可验证方向；\n"
-        "3. 若所有方向确实已收敛，**不要**再声明新 Idea，直接在回复中输出 ## 结论 说明收敛原因。\n"
+        "2. 若存在尚未被利用的事实组合，用 idea_upsert 产出 1~3 条新的可验证方向"
+        "（同样要写全 hypothesis/verify_method/expected_evidence/asset）；\n"
+        "3. 若某方向因前置条件未满足而阻塞（尤其前置方向已 failed/skipped），"
+        "用 idea_upsert 的 depends_on 重排依赖，或声明一条可替代的可验证方向；\n"
+        "4. 若所有方向确实已收敛，**不要**再声明新 Idea，直接在回复中输出 ## 结论 说明收敛原因。\n"
         "本任务不强制产生新 Idea，但必须写一条 memory_write（fact 或 failure）总结判断依据。"
     ),
 }
@@ -131,6 +153,19 @@ class Dispatcher:
         self._stop_reason = ""
         self._wake = asyncio.Event()
         self._started_wall = self.clock()
+        #: v13：空闲期参数与统计（单测据此断言"事件唤醒 <1s 决策 / 突发只决策一次"）
+        self.debounce_seconds = max(0.0, float(getattr(config.dispatcher, "debounce_ms", 0)) / 1000.0)
+        self.wake_events = 0
+        self.wake_timeouts = 0
+        #: v14：账本即时唤醒（新 fact 解锁依赖方向）
+        self.ledger_wakes = 0
+        self._ledger_wake_at = 0.0
+        self._challenge_id = ""
+        #: 触发式调度：Solver 一结束就让控制回路立刻决策（关闭后退回纯轮询）
+        if bool(getattr(config.dispatcher, "trigger_on_solver_done", True)) and pool is not None:
+            attach = getattr(pool, "attach_wake", None)
+            if callable(attach):
+                attach(self._wake)
 
     # ------------------------------------------------------------------
     # 对外控制
@@ -148,11 +183,38 @@ class Dispatcher:
     def stop_requested(self) -> bool:
         return self._stop_requested
 
+    def wake_ledger(self, challenge_id: str = "", reason: str = "") -> None:
+        """账本出现**新结论**（fact / verified）→ 让控制回路立刻重算一次扇出。
+
+        为什么值得单独一条唤醒：新 fact 可能满足某条 Idea 的 ``fact:<关键词>`` 依赖，
+        原本要等当前 Solver 跑完才派发；早一轮就可能省掉几分钟墙钟。
+
+        节流（``dispatcher.ledger_wake_min_seconds``）：一次 run 里连续写 5 条 fact 若每次都唤醒，
+        会把 Dispatcher 打成忙循环（每轮 snapshot 是 5~6 次 DB 查询）。窗口内的写入不唤醒，
+        反正下一次决策一定会读到最新快照，信息不会丢。
+        """
+        if self._challenge_id and challenge_id and challenge_id != self._challenge_id:
+            return
+        window = max(0.0, float(getattr(self.config.dispatcher, "ledger_wake_min_seconds", 0) or 0))
+        if window <= 0:
+            return
+        now = time.monotonic()
+        if now - self._ledger_wake_at < window:
+            return
+        self._ledger_wake_at = now
+        self.ledger_wakes += 1
+        logger.debug("账本唤醒控制回路（%s）", reason or "ledger")
+        try:
+            self._wake.set()
+        except Exception:  # noqa: BLE001 - 唤醒失败不影响写入方
+            logger.debug("账本唤醒失败", exc_info=True)
+
     # ------------------------------------------------------------------
     # 主回路
     # ------------------------------------------------------------------
     async def run(self, challenge_id: str) -> TerminationVerdict:
         """运行控制回路直到出现终止结论。"""
+        self._challenge_id = challenge_id
         logger.info("Dispatcher 启动：challenge=%s，interval=%.2fs", challenge_id, self.interval_seconds)
         while True:
             snapshot = await self.snapshot(challenge_id)
@@ -163,13 +225,29 @@ class Dispatcher:
             action = self.policy.decide(snapshot)
             self.ticks += 1
             await self.execute(snapshot, action)
-            # 可中断的轮询间隔：request_stop（人工停止）会立即唤醒回路评估 STOPPED，
-            # 而不必等满一个 interval 才响应
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=self.interval_seconds)
-                self._wake.clear()
-            except TimeoutError:
-                pass
+            await self._idle()
+
+    async def _idle(self) -> None:
+        """空闲期：事件唤醒优先，``interval`` 兜底，``debounce`` 合并突发。
+
+        - ``request_stop`` / Solver 结束 ⇒ 立即醒，不必等满一个 interval（原先平均空转 5s）；
+        - 突发多事件（4 个 Solver 同时结束）⇒ 合并成**一次**决策，避免同一状态被连算多轮；
+        - 完全无事件 ⇒ 按 ``interval`` 醒来做心跳，这是 R7 必产地板的驱动来源。
+        """
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout=self.interval_seconds)
+            woke_by_event = True
+        except TimeoutError:
+            woke_by_event = False
+        self._wake.clear()
+        if not woke_by_event:
+            self.wake_timeouts += 1
+            return
+        self.wake_events += 1
+        if self.debounce_seconds > 0:
+            await asyncio.sleep(self.debounce_seconds)
+            # 合并窗内到达的事件已被下一轮 snapshot 覆盖，这里清掉避免"多余的一次唤醒"
+            self._wake.clear()
 
     # ------------------------------------------------------------------
     # 快照
@@ -190,9 +268,56 @@ class Dispatcher:
                 claimed_by=i.get("claimedBy"),
                 age_seconds=seconds_since(i.get("lastTransitionAt") or i.get("createdAt")),
                 created_at=str(i.get("createdAt") or ""),
+                depends_on=tuple(
+                    str(d) for d in (i.get("meta") or {}).get("depends_on", []) if str(d).strip()
+                ),
+                asset=str((i.get("meta") or {}).get("asset") or ""),
+                # v12：重派预算与上次结局（缺省 0 = 用配置默认值）
+                attempt=int((i.get("meta") or {}).get("attempt") or 0),
+                max_attempts=int((i.get("meta") or {}).get("max_attempts") or 0),
+                last_outcome=str((i.get("meta") or {}).get("last_outcome") or ""),
+                last_outcome_summary=str((i.get("meta") or {}).get("last_outcome_summary") or ""),
+                parent_ids=tuple(
+                    str(p) for p in (i.get("meta") or {}).get("parent_ids", []) if str(p).strip()
+                ),
+                hypothesis=str((i.get("meta") or {}).get("hypothesis") or ""),
+                verify_method=str((i.get("meta") or {}).get("verify_method") or ""),
+                expected_evidence=str((i.get("meta") or {}).get("expected_evidence") or ""),
             )
             for i in ideas_raw
         ]
+        # v12：最近一次 verified 的方向（R1c 深度优先的锚点；空 = 还没有成功过的方向）
+        last_verified = ""
+        last_stamp = ""
+        for raw in ideas_raw:
+            if str(raw.get("status")) != "verified":
+                continue
+            stamp = str(raw.get("lastTransitionAt") or raw.get("createdAt") or "")
+            if not last_verified or stamp >= last_stamp:
+                last_verified, last_stamp = str(raw["id"]), stamp
+        # v11：持久 todo 链 + fact/evidence 文本（依赖判定的两项依据）
+        try:
+            todos_raw = await self.repos.challenge_todos.list(challenge_id, limit=50)
+        except Exception:  # noqa: BLE001 - 旧库未迁移时降级为空，控制回路不中断
+            logger.debug("持久 todo 读取失败 challenge=%s", challenge_id, exc_info=True)
+            todos_raw = []
+        todos = [
+            TodoView(
+                id=str(t["id"]),
+                content=str(t["content"]),
+                status=str(t["status"]),
+                depends_on=tuple(t.get("dependsOn") or ()),
+                asset=str(t.get("asset") or ""),
+                idea_id=str(t.get("ideaId") or ""),
+            )
+            for t in todos_raw
+        ]
+        fact_rows = await self.repos.memories.list(
+            challenge_id, kinds=["fact", "evidence"], limit=200
+        )
+        fact_texts = tuple(
+            f"{m.get('summary') or ''} {str(m.get('body') or '')[:500]}" for m in fact_rows
+        )
 
         live_runs = {run.solver_run_id: run for run in self.pool.active() if run.solver_run_id}
         rows = await self.repos.solver_runs.list(challenge_id, limit=200)
@@ -247,6 +372,13 @@ class Dispatcher:
         memory_counts = await self.repos.memories.count_by_kind(challenge_id)
         task_counts = await self.repos.solver_runs.count_by_task_type(challenge_id, finished_only=False)
         flags = await self.repos.flags.list_by_challenge(challenge_id, limit=50)
+        # v14：目标量化验收——题目要求 N 个 flag 时，拿够 N 个才算成功（默认 N=1 行为不变）
+        required_flags = (
+            parse_required_flags(challenge)
+            if bool(getattr(self.config.termination, "quantified_goal", True))
+            else 1
+        )
+        goal = goal_progress(flags, required_flags)
         elapsed = seconds_since(session.get("startedAt")) if session else (self.clock() - self._started_wall)
         budget_minutes = float((session or {}).get("timeBudgetMinutes") or 0)
 
@@ -265,7 +397,13 @@ class Dispatcher:
             failures_count=int(memory_counts.get("failure", 0)),
             hints_count=int(memory_counts.get("hint", 0)),
             memories_count=sum(memory_counts.values()),
-            flag_verified=any(bool(f.get("validated")) for f in flags),
+            todos=todos,
+            fact_texts=fact_texts,
+            retry_max_attempts=int(getattr(self.config.solver, "retry_max_attempts", 0) or 0),
+            last_verified_id=last_verified,
+            flag_verified=goal.satisfied,
+            goal_have=goal.have,
+            goal_required=max(1, goal.required),
             elapsed_seconds=elapsed,
             time_budget_seconds=budget_minutes * 60,
             since_last_spawn_seconds=(
@@ -309,7 +447,14 @@ class Dispatcher:
         label = type(action).__name__
         detail: dict[str, Any] = {"action": label, "reason": getattr(action, "reason", "")}
         if isinstance(action, SpawnExplore):
-            detail.update({"ideaId": action.idea_id, "ideaText": action.idea_text})
+            detail.update(
+                {
+                    "ideaId": action.idea_id,
+                    "ideaText": action.idea_text,
+                    "retry": action.retry,
+                    "priorOutcome": action.prior_outcome,
+                }
+            )
             await self._spawn_explore(snapshot, action)
         elif isinstance(action, SpawnBootstrap):
             await self._spawn(snapshot, task_type="bootstrap", idea=None)
@@ -343,6 +488,9 @@ class Dispatcher:
                 "snapshotSummary": {
                     "ideas": len(snapshot.ideas),
                     "pendingIdeas": len(snapshot.pending_ideas),
+                    "readyIdeas": len(snapshot.ready_pending_ideas),
+                    "blockedIdeas": len(snapshot.blocked_pending_ideas),
+                    "todos": len(snapshot.todos),
                     "testingIdeas": len(snapshot.testing_ideas),
                     "solvers": len(snapshot.solvers),
                     "running": snapshot.running_count,
@@ -360,18 +508,46 @@ class Dispatcher:
         )
 
     async def _spawn_explore(self, snapshot: ChallengeSnapshot, action: SpawnExplore) -> None:
-        """认领 Idea 并派发 explore（认领失败则跳过本轮）。"""
+        """认领 Idea 并派发 explore（认领失败则跳过本轮）。
+
+        v12：除 ``pending`` 外，也接受**可重派状态**（exhausted/blocked/stopped）——
+        走状态机 ``→ testing`` 会自动累加 ``attempt``，Policy 据此判断还能不能再试。
+        """
         solver_run_id = new_id("solver_")
-        idea = await self.repos.ideas.get(action.idea_id)
-        if idea is None or idea["status"] != "pending":
-            logger.info("Idea %s 已不可认领（%s），跳过本轮派发", action.idea_id, (idea or {}).get("status"))
+        if not self.pool.has_capacity():
+            # 先查容量再认领：否则认领成功后派发失败，Idea 会卡在 testing 无人执行
+            logger.info("并发已满，跳过本轮 Idea 认领（%s）", action.idea_id)
             return
-        await self.repos.ideas.update_status(action.idea_id, "testing", claimed_by=solver_run_id)
+        idea = await self.repos.ideas.get(action.idea_id)
+        if idea is None:
+            logger.info("Idea %s 不存在，跳过本轮派发", action.idea_id)
+            return
+        status = str(idea["status"])
+        if status != "pending" and status not in RETRYABLE_STATUS_VALUES:
+            logger.info("Idea %s 已不可认领（%s），跳过本轮派发", action.idea_id, status)
+            return
+        try:
+            await IdeaService(self.repos).transition(
+                snapshot.challenge_id,
+                action.idea_id,
+                "testing",
+                evidence_summary=(
+                    f"重派（上次结局：{status}）" if status != "pending" else ""
+                ),
+                actor="system",
+                solver_run_id=solver_run_id,
+                allow_privileged_source=True,
+            )
+        except IdeaTransitionError as exc:
+            logger.warning("Idea %s 认领失败：%s", action.idea_id, exc)
+            return
         await self._spawn(
             snapshot,
             task_type="explore",
-            idea={"id": action.idea_id, "text": action.idea_text or str(idea["text"])},
+            # 传完整 idea 行（含 meta 里的契约字段），交接包需要回填假设/验证方式/判据
+            idea={**idea, "id": action.idea_id, "text": action.idea_text or str(idea["text"])},
             solver_run_id=solver_run_id,
+            retry_from=action if action.retry else None,
         )
 
     async def _spawn(
@@ -381,6 +557,7 @@ class Dispatcher:
         task_type: str,
         idea: dict[str, Any] | None,
         solver_run_id: str | None = None,
+        retry_from: SpawnExplore | None = None,
     ) -> None:
         if not self.pool.has_capacity():
             logger.info("并发已满，放弃本次派发（%s）", task_type)
@@ -388,7 +565,52 @@ class Dispatcher:
         challenge = await self.repos.challenges.get(snapshot.challenge_id)
         prompt, tool_names, agent_id = self._worker_setup(challenge)
         idea_text = str((idea or {}).get("text") or "")
-        handoff = HANDOFF_TEMPLATES.get(task_type, HANDOFF_TEMPLATES["explore"]).format(idea_text=idea_text)
+        meta = dict((idea or {}).get("meta") or {})
+        prior_block = ""
+        if retry_from is not None:
+            # v12：续派/重投必须带上次进度，否则模型会从头重跑（等于白烧一轮 token）
+            prior = (retry_from.prior_summary or "").strip() or "（上次没有留下总结）"
+            prior_block = (
+                "\n- **这是重派，不是新任务**：上次结局 "
+                f"{retry_from.prior_outcome or 'exhausted'}（被预算/故障中断，不是「此路不通」）\n"
+                f"- 上次进度：{prior[:600]}\n"
+                "- 先用 trace_search 只查这条方向相关的痕迹，**接着上次的位置继续**，"
+                "不要重复已经做过的侦察；如果上次的结论让你认为这条路确实死了，"
+                "直接 idea_transition(status=failed) 写清排除路径并结束。"
+            )
+        fields = {
+            "idea_id": str((idea or {}).get("id") or "-"),
+            "idea_text": idea_text,
+            "hypothesis": str(meta.get("hypothesis") or "（未填写：先想清楚为什么相信它）"),
+            "verify_method": str(meta.get("verify_method") or "（未填写：先定一条验证命令）"),
+            "expected_evidence": str(meta.get("expected_evidence") or "（未填写：先定成立判据）"),
+            "asset": str(meta.get("asset") or "（未锚定资产）"),
+            "depends_on": ", ".join(str(d) for d in meta.get("depends_on") or []) or "无",
+            "prior_block": prior_block,
+        }
+        handoff = HANDOFF_TEMPLATES.get(task_type, HANDOFF_TEMPLATES["explore"]).format(**fields)
+        if snapshot.goal_required > 1:
+            # 多 flag 题目：必须让 Worker 知道"还差几个"，否则拿到一个就收尾
+            handoff += (
+                f"\n\n【目标进度】本题需要 {snapshot.goal_required} 个 flag，"
+                f"已取得 {snapshot.goal_have} 个。"
+                "只拿到一部分时**不要**宣布完成：继续按未覆盖的资产推进，"
+                "并在写回时用 flag_submit 逐个提交。"
+            )
+        # v11：把当前依赖阻塞点与持久 todo 链一并交给归纳/开局任务（控制面仍不调用 LLM）
+        if task_type in {"bootstrap", "reason"}:
+            brief = self._dependency_brief(snapshot)
+            if brief:
+                handoff = (handoff + "\n\n" + brief)[:4000]
+        if task_type == "bootstrap":
+            # v15：同题型的历史经验（严格匹配才注入，且带"必须重新验证"的免责措辞）
+            lesson_block = await self._lesson_block(challenge)
+            if lesson_block:
+                handoff = (handoff + "\n\n" + lesson_block)[:6000]
+            # v16：本地方法论预注入（skills/ 语料，省掉开局"先检索一次"的往返）
+            knowledge_block = await self._knowledge_block(challenge)
+            if knowledge_block:
+                handoff = (handoff + "\n\n" + knowledge_block)[:8000]
 
         spec = SolverSpec(
             challenge_id=snapshot.challenge_id,
@@ -401,6 +623,8 @@ class Dispatcher:
             tool_names=tool_names,
             tactic_id="",
             run_id=solver_run_id or new_id("solver_"),
+            # v14：把"写回新结论即唤醒"的钩子交给 Worker 的上下文（工具层调用，无 LLM 决策）
+            services={"ledger_wake": partial(self.wake_ledger, snapshot.challenge_id)},
             conversation_title=(
                 f"[{task_type}]"
                 + f" {challenge.get('name') if challenge else snapshot.challenge_id}"
@@ -409,6 +633,28 @@ class Dispatcher:
         self.pool.start(spec)
         self._last_spawn_at = time.monotonic()
         logger.info("Dispatcher 派发 %s（solver=%s，idea=%s）", task_type, spec.run_id, spec.idea_id)
+
+    @staticmethod
+    def _dependency_brief(snapshot: ChallengeSnapshot) -> str:
+        """给 reason/bootstrap 的确定性依赖摘要（不推断、不决策，只描述现状）。"""
+        lines: list[str] = []
+        blocked = snapshot.blocked_pending_ideas
+        if blocked:
+            lines.append("[依赖阻塞] 以下方向暂不可派发：")
+            for idea in blocked[:6]:
+                reasons = dependency_blockers(idea, snapshot)
+                lines.append(
+                    f"- {idea.id}: {idea.text[:70]}"
+                    + (f" ← {'；'.join(reasons[:3])}" if reasons else "")
+                )
+        if snapshot.todos:
+            lines.append("[持久 todo 链] ")
+            for todo in snapshot.todos[:8]:
+                lines.append(
+                    f"- {todo.id} [{todo.status}] {todo.content[:70]}"
+                    + (f"（依赖 {','.join(todo.depends_on[:3])}）" if todo.depends_on else "")
+                )
+        return "\n".join(lines)
 
     async def _stop_solver(self, snapshot: ChallengeSnapshot, action: StopSolver) -> None:
         """停止 Solver：进程内的走协作式取消；僵尸行直接归档并补 failure Memory。"""
@@ -471,6 +717,13 @@ class Dispatcher:
                         if tool not in tools:
                             tools.append(tool)
 
+        # v2 Solver 必须能看到账本工具；agent 定义里的 tools 可能漏配新增工具。
+        # 只在 state_v2 开启时注入，v1 roles 模式的工具面保持完全一致。
+        if self.config.state_v2.enabled:
+            tools = list(tools or [])
+            for name in LEDGER_TOOLS:
+                if name not in tools:
+                    tools.append(name)
         return prompt, (tools or None), agent_id
 
     def _specialist_for(self, challenge: dict[str, Any] | None) -> AgentDefinition | None:
@@ -493,6 +746,103 @@ class Dispatcher:
     # ------------------------------------------------------------------
     # 收尾
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # v16：本地方法论预注入
+    # ------------------------------------------------------------------
+    async def _knowledge_block(self, challenge: dict[str, Any] | None) -> str:
+        """开局把最相关的方法论片段塞进交接包（检索自 ``skills/``）。
+
+        与 ``search_knowledge_base`` 工具的分工：工具是"卡住时主动查"，这里是"开局先给方向"，
+        省掉一次模型往返（一次往返通常就是 10~20 秒 + 一份工具结果 token）。
+
+        措辞必须标明"通用方法，不是本题事实"——方法论被当成事实依据，会让 Worker 跳过验证。
+        """
+        cfg = self.config.knowledge
+        if not bool(getattr(cfg, "enabled", False)) or not bool(getattr(cfg, "bootstrap_inject", True)):
+            return ""
+        if not challenge:
+            return ""
+        query = " ".join(
+            str(challenge.get(key) or "") for key in ("category", "name", "description")
+        ).strip()
+        if len(query) < 4:
+            return ""
+        top_k = max(1, int(getattr(cfg, "bootstrap_top", 2) or 2))
+        try:
+            from ..knowledge.retriever import get_index
+
+            # 首次调用会建索引（读 skills/**.md），放线程里避免阻塞事件循环
+            index = await asyncio.to_thread(get_index, self.config)
+            results = await asyncio.to_thread(index.search, query, top_k)
+        except Exception:  # noqa: BLE001 - 知识库失败绝不能挡住开局
+            logger.debug("知识库预注入失败", exc_info=True)
+            return ""
+        if not results:
+            return ""
+        lines = [
+            "【本地方法论命中（检索自 skills/，是通用方法，**不是本题事实**：需在本题上验证）】"
+        ]
+        for item in results[:top_k]:
+            title = str(item.get("title") or "").strip()
+            text = " ".join(str(item.get("text") or "").split())
+            lines.append(f"- 【{title}】{text[:320]}")
+        block = "\n".join(lines)
+        limit = max(320, int(getattr(cfg, "bootstrap_max_chars", 1200) or 1200))
+        return block if len(block) <= limit else block[: limit - 1] + "…"
+
+    # ------------------------------------------------------------------
+    # v15：跨题经验（P2-12）
+    # ------------------------------------------------------------------
+    async def _lesson_block(self, challenge: dict[str, Any] | None) -> str:
+        """同题型经验块（严格匹配；没有匹配就返回空，宁可不给）。"""
+        if not bool(getattr(self.config.dispatcher, "lesson_reuse", True)) or not challenge:
+            return ""
+        category = str(challenge.get("category") or "")
+        if not category:
+            return ""
+        try:
+            lessons = await self.repos.lessons.list_by_category(category, limit=50)
+        except Exception:  # noqa: BLE001 - 旧库未迁移时静默跳过
+            logger.debug("经验查询失败", exc_info=True)
+            return ""
+        matched = match_lessons(
+            lessons,
+            challenge,
+            threshold=float(getattr(self.config.dispatcher, "lesson_match_threshold", 0.3) or 0.3),
+            limit=int(getattr(self.config.dispatcher, "lesson_top", 3) or 3),
+        )
+        if not matched:
+            return ""
+        try:
+            await self.repos.lessons.mark_hit([str(item["id"]) for item in matched])
+        except Exception:  # noqa: BLE001 - 计数失败不影响注入
+            logger.debug("经验命中计数失败", exc_info=True)
+        return render_lessons(matched, limit=int(getattr(self.config.dispatcher, "lesson_top", 3) or 3))
+
+    async def _persist_lessons(self, challenge_id: str, verdict: TerminationVerdict) -> int:
+        """把本场的经验落库（同一题只写一次；任何异常都不影响归档）。"""
+        if not bool(getattr(self.config.dispatcher, "lesson_reuse", True)):
+            return 0
+        try:
+            if await self.repos.lessons.list_source(challenge_id):
+                return 0  # 幂等：重放/重复结束时不再追加
+            challenge = await self.repos.challenges.get(challenge_id)
+            ideas = await self.repos.ideas.list(challenge_id, limit=200)
+            memories = await self.repos.memories.list(challenge_id, limit=200)
+            lessons = extract_lessons(
+                challenge,
+                ideas=ideas,
+                memories=memories,
+                verdict=verdict.value,
+                challenge_id=challenge_id,
+            )
+            for lesson in lessons:
+                await self.repos.lessons.add(**lesson)
+            return len(lessons)
+        except Exception:  # noqa: BLE001 - 经验是"锦上添花"，绝不能拖垮收尾
+            logger.debug("经验提炼失败 challenge=%s", challenge_id, exc_info=True)
+            return 0
+
     async def finish(
         self,
         challenge_id: str,
@@ -526,6 +876,9 @@ class Dispatcher:
             except Exception:  # noqa: BLE001 - 归档失败不能中断收尾
                 logger.debug("结束归档时跳过 Idea %s 失败", idea.get("id"), exc_info=True)
 
+        # 3a) v15：跨题经验提炼（确定性、幂等；失败不影响归档）
+        lessons_written = await self._persist_lessons(challenge_id, verdict)
+
         # 3) 账本留痕（系统来源）
         report_path = await self._writeup(challenge_id)
         memories = await MemoryService(self.repos).write(
@@ -539,7 +892,8 @@ class Dispatcher:
                 f"facts={snapshot.facts_count} failures={snapshot.failures_count} hints={snapshot.hints_count}\n"
                 f"Solver：派发 {len(snapshot.solvers)}，conclude 产出 {concluded}\n"
                 f"未验证方向已归档 {skipped} 条\n"
-                f"writeup={report_path or '（未生成）'}"
+                f"writeup={report_path or '（未生成）'}\n"
+                f"经验条目={lessons_written}"
             ),
             source="system",
             allow_privileged_source=True,

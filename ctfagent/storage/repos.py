@@ -925,6 +925,12 @@ class Repos:
         self.memories = MemoryRepo(db)
         self.solver_runs = SolverRunRepo(db)
         self.challenge_sessions = ChallengeSessionRepo(db)
+        # v11：持久 todo 链 / Solver 过程痕迹 / 资产锚点（迁移 011 新增表）
+        self.challenge_todos = ChallengeTodoRepo(db)
+        self.solver_traces = SolverTraceRepo(db)
+        self.asset_index = AssetIndexRepo(db)
+        # v13：跨题经验（迁移 013 新增表）
+        self.lessons = LessonRepo(db)
         # U6a：多模式审查裁决留痕（迁移 005 新增表）
         self.hitl_decisions = HitlDecisionRepo(db)
         # v10：竞赛自动化模式（迁移 010 新增表）—— 竞赛级全局黑板/能力/题目池/提交/策略状态
@@ -947,13 +953,25 @@ class IdeaRepo:
         text: str,
         idea_id: str | None = None,
         created_by: str = "agent",
+        meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = _now_iso()
         new = idea_id or new_id("idea_")
         await self.db.execute(
             "INSERT INTO ideas(id, challenge_id, text, status, created_by, claimed_by, "
             "created_at, updated_at, last_transition_at, meta) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (new, challenge_id, text, "pending", created_by or "agent", None, now, now, None, "{}"),
+            (
+                new,
+                challenge_id,
+                text,
+                "pending",
+                created_by or "agent",
+                None,
+                now,
+                now,
+                None,
+                _dumps(meta or {}),
+            ),
         )
         created = await self.get(new)
         assert created is not None
@@ -993,6 +1011,19 @@ class IdeaRepo:
                 "UPDATE ideas SET status=?, updated_at=?, last_transition_at=? WHERE id=?",
                 (status, now, now if touch_transition else None, idea_id),
             )
+        return await self.get(idea_id)
+
+    async def update_meta(self, idea_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        """合并 Idea 的扩展元数据（depends_on / asset 等），不触碰状态与认领。"""
+        current = await self.get(idea_id)
+        if current is None:
+            return None
+        merged = dict(current.get("meta") or {})
+        merged.update(patch or {})
+        await self.db.execute(
+            "UPDATE ideas SET meta=?, updated_at=? WHERE id=?",
+            (_dumps(merged), _now_iso(), idea_id),
+        )
         return await self.get(idea_id)
 
     async def list_many(
@@ -1041,6 +1072,19 @@ class IdeaRepo:
             "SELECT status, COUNT(*) AS n FROM ideas WHERE challenge_id=? GROUP BY status", (challenge_id,)
         )
         return {str(r["status"]): int(r["n"]) for r in rows}
+
+    async def touch_claim(self, idea_id: str, *, claimed_by: str, claim_expires_at: str) -> None:
+        """M1 续约：只刷新认领者与租约到期时间，**不碰状态**。
+
+        v12 之前这里复用了 ``update_status(..., "testing")``，等于绕过状态机直接改状态：
+        一是会把未认领的 Idea 偷偷置为 testing，二是跳过了 ``attempt`` 计数
+        （重派预算就再也算不准）。续约只是"我还活着"，不是一次状态转换。
+        """
+        await self.db.execute(
+            "UPDATE ideas SET claimed_by=COALESCE(claimed_by, ?), claim_expires_at=?, "
+            "updated_at=? WHERE id=? AND status='testing'",
+            (claimed_by, claim_expires_at, _now_iso(), idea_id),
+        )
 
     async def release_claim(self, idea_id: str) -> None:
         """M1 租约回收：把认领过期的 testing Idea 退回 pending。
@@ -1095,6 +1139,67 @@ class IdeaRepo:
         await self.db.execute("DELETE FROM ideas WHERE id=?", (idea_id,))
 
 
+class LessonRepo:
+    """跨题经验（v13，迁移 013 新增表）。"""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def add(
+        self,
+        *,
+        category: str,
+        kind: str,
+        title: str,
+        body: str = "",
+        fingerprint: str = "",
+        source_challenge_id: str = "",
+        verdict: str = "",
+    ) -> dict[str, Any]:
+        new = new_id("lesson_")
+        await self.db.execute(
+            "INSERT INTO challenge_lessons(id, category, kind, title, body, fingerprint, "
+            "source_challenge_id, verdict, hits, created_at) VALUES(?,?,?,?,?,?,?,?,0,?)",
+            (
+                new,
+                category or "",
+                kind or "path",
+                title,
+                body or "",
+                fingerprint or "",
+                source_challenge_id or "",
+                verdict or "",
+                _now_iso(),
+            ),
+        )
+        row = await self.db.fetchone("SELECT * FROM challenge_lessons WHERE id=?", (new,))
+        return _normalize_lesson(row) if row else {}
+
+    async def list_by_category(self, category: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = await self.db.fetchall(
+            "SELECT * FROM challenge_lessons WHERE category=? ORDER BY created_at DESC LIMIT ?",
+            (category or "", max(1, int(limit))),
+        )
+        return [_normalize_lesson(r) for r in rows]
+
+    async def list_source(self, challenge_id: str) -> list[dict[str, Any]]:
+        rows = await self.db.fetchall(
+            "SELECT * FROM challenge_lessons WHERE source_challenge_id=? ORDER BY created_at DESC",
+            (challenge_id,),
+        )
+        return [_normalize_lesson(r) for r in rows]
+
+    async def mark_hit(self, lesson_ids: list[str]) -> None:
+        for lesson_id in lesson_ids:
+            await self.db.execute(
+                "UPDATE challenge_lessons SET hits = hits + 1 WHERE id=?", (lesson_id,)
+            )
+
+    async def count(self) -> int:
+        row = await self.db.fetchone("SELECT COUNT(*) AS n FROM challenge_lessons")
+        return int((row or {}).get("n") or 0)
+
+
 class MemoryRepo:
     """挑战级 Memory（追加式事实记录）仓储。"""
 
@@ -1111,12 +1216,26 @@ class MemoryRepo:
         source: str = "agent",
         solver_run_id: str | None = None,
         from_idea_id: str | None = None,
+        confidence: str = "observed",
+        evidence: str = "",
     ) -> dict[str, Any]:
         new = new_id("mem_")
         await self.db.execute(
             "INSERT INTO memories(id, challenge_id, kind, summary, body, source, solver_run_id, "
-            "created_at, from_idea_id) VALUES(?,?,?,?,?,?,?,?,?)",
-            (new, challenge_id, kind, summary, body, source, solver_run_id, _now_iso(), from_idea_id),
+            "created_at, from_idea_id, confidence, evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                new,
+                challenge_id,
+                kind,
+                summary,
+                body,
+                source,
+                solver_run_id,
+                _now_iso(),
+                from_idea_id,
+                confidence or "observed",
+                evidence or "",
+            ),
         )
         created = await self.get(new)
         assert created is not None
@@ -1599,6 +1718,24 @@ def _normalize_memory(row: dict[str, Any]) -> dict[str, Any]:
         "createdAt": row.get("created_at"),
         # M2：产出该事实的 Idea（因果边的反向指针）
         "fromIdeaId": row.get("from_idea_id"),
+        # v12：写回纪律——观测还是推断 + 一行证据（压缩时 pin 住）
+        "confidence": str(row.get("confidence") or "observed"),
+        "evidence": str(row.get("evidence") or ""),
+    }
+
+
+def _normalize_lesson(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "category": row.get("category") or "",
+        "kind": row.get("kind") or "path",
+        "title": row.get("title") or "",
+        "body": row.get("body") or "",
+        "fingerprint": row.get("fingerprint") or "",
+        "sourceChallengeId": row.get("source_challenge_id") or "",
+        "verdict": row.get("verdict") or "",
+        "hits": int(row.get("hits") or 0),
+        "createdAt": row.get("created_at"),
     }
 
 
@@ -1966,10 +2103,318 @@ def _normalize_project(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# v11：持久 todo 链 / Solver 过程痕迹 / 资产锚点
+# ---------------------------------------------------------------------------
+class ChallengeTodoRepo:
+    """按题持久的 todo 链（跨 Solver 会话共享，区别于会话级 write_todos）。"""
+
+    VALID_STATUS = frozenset({"pending", "in_progress", "completed", "blocked"})
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def upsert(
+        self,
+        *,
+        challenge_id: str,
+        content: str,
+        todo_id: str | None = None,
+        status: str = "pending",
+        depends_on: list[str] | None = None,
+        asset: str = "",
+        idea_id: str = "",
+    ) -> dict[str, Any]:
+        clean = " ".join((content or "").split())
+        if not clean:
+            raise ValueError("todo content 不能为空")
+        resolved_status = (status or "pending").strip().lower()
+        if resolved_status not in self.VALID_STATUS:
+            resolved_status = "pending"
+        deps = [str(d).strip() for d in (depends_on or []) if str(d).strip()][:16]
+        now = _now_iso()
+        existing = await self.get(todo_id) if todo_id else None
+        if existing is not None:
+            await self.db.execute(
+                "UPDATE challenge_todos SET content=?, status=?, depends_on=?, asset=?, idea_id=?, "
+                "updated_at=? WHERE id=? AND challenge_id=?",
+                (
+                    clean,
+                    resolved_status,
+                    _dumps(deps),
+                    (asset or "").strip()[:200],
+                    (idea_id or "").strip(),
+                    now,
+                    existing["id"],
+                    challenge_id,
+                ),
+            )
+            found = await self.get(existing["id"])
+            assert found is not None
+            return found
+        row = await self.db.fetchone(
+            "SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM challenge_todos WHERE challenge_id=?",
+            (challenge_id,),
+        )
+        position = int((row or {}).get("next_position") or 0)
+        new = todo_id or new_id("todo_")
+        await self.db.execute(
+            "INSERT INTO challenge_todos(id, challenge_id, content, status, depends_on, asset, "
+            "idea_id, position, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                new,
+                challenge_id,
+                clean,
+                resolved_status,
+                _dumps(deps),
+                (asset or "").strip()[:200],
+                (idea_id or "").strip(),
+                position,
+                now,
+                now,
+            ),
+        )
+        created = await self.get(new)
+        assert created is not None
+        return created
+
+    async def get(self, todo_id: str) -> dict[str, Any] | None:
+        row = await self.db.fetchone("SELECT * FROM challenge_todos WHERE id=?", (todo_id,))
+        return _normalize_todo(row) if row else None
+
+    async def list(
+        self, challenge_id: str, *, statuses: list[str] | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        params: list[Any] = [challenge_id]
+        clause = ""
+        if statuses:
+            clause = f" AND status IN ({','.join('?' * len(statuses))})"
+            params.extend(statuses)
+        rows = await self.db.fetchall(
+            f"SELECT * FROM challenge_todos WHERE challenge_id=?{clause} "
+            "ORDER BY position ASC, rowid ASC LIMIT ?",
+            (*params, max(1, int(limit))),
+        )
+        return [_normalize_todo(r) for r in rows]
+
+    async def update_status(self, todo_id: str, status: str) -> dict[str, Any] | None:
+        if status not in self.VALID_STATUS:
+            return await self.get(todo_id)
+        await self.db.execute(
+            "UPDATE challenge_todos SET status=?, updated_at=? WHERE id=?",
+            (status, _now_iso(), todo_id),
+        )
+        return await self.get(todo_id)
+
+
+class SolverTraceRepo:
+    """过程痕迹：未升级为 fact 的观察，可供其他 Solver 检索复用。"""
+
+    VALID_KINDS = frozenset({"observation", "hypothesis", "deadend"})
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def append(
+        self,
+        *,
+        challenge_id: str,
+        solver_run_id: str,
+        kind: str,
+        summary: str,
+        detail: str = "",
+        asset: str = "",
+    ) -> dict[str, Any]:
+        clean_summary = " ".join((summary or "").split())[:500]
+        if not clean_summary:
+            raise ValueError("trace summary 不能为空")
+        resolved = (kind or "observation").strip().lower()
+        if resolved not in self.VALID_KINDS:
+            resolved = "observation"
+        new = new_id("trace_")
+        await self.db.execute(
+            "INSERT INTO solver_traces(id, challenge_id, solver_run_id, kind, summary, detail, "
+            "asset, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                new,
+                challenge_id,
+                solver_run_id or "",
+                resolved,
+                clean_summary,
+                (detail or "")[:4000],
+                (asset or "").strip()[:200],
+                _now_iso(),
+            ),
+        )
+        row = await self.db.fetchone("SELECT * FROM solver_traces WHERE id=?", (new,))
+        assert row is not None
+        return _normalize_trace(row)
+
+    async def search(
+        self,
+        challenge_id: str,
+        *,
+        query: str = "",
+        asset: str = "",
+        exclude_solver_run_id: str = "",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """仅查当前题目；默认排除自己的痕迹（复用他人观察才是有价值的）。"""
+        params: list[Any] = [challenge_id]
+        sql = "SELECT * FROM solver_traces WHERE challenge_id=?"
+        if exclude_solver_run_id:
+            sql += " AND solver_run_id != ?"
+            params.append(exclude_solver_run_id)
+        if asset:
+            sql += " AND asset LIKE ?"
+            params.append(f"%{asset.strip()}%")
+        if query:
+            sql += " AND (summary LIKE ? OR detail LIKE ?)"
+            term = f"%{query.strip()}%"
+            params.extend([term, term])
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(max(1, min(50, int(limit))))
+        rows = await self.db.fetchall(sql, tuple(params))
+        return [_normalize_trace(r) for r in rows]
+
+    async def count_for_run(self, solver_run_id: str) -> int:
+        row = await self.db.fetchone(
+            "SELECT COUNT(*) AS n FROM solver_traces WHERE solver_run_id=?", (solver_run_id,)
+        )
+        return int((row or {}).get("n") or 0)
+
+
+class AssetIndexRepo:
+    """资产锚点索引：Idea / Memory / Trace → 目标资产（端点/主机/文件）。"""
+
+    VALID_REF_TYPES = frozenset({"idea", "memory", "trace", "todo"})
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def record(
+        self,
+        challenge_id: str,
+        asset: str,
+        ref_type: str,
+        ref_id: str,
+    ) -> bool:
+        clean = " ".join((asset or "").split())[:200]
+        if not clean or ref_type not in self.VALID_REF_TYPES or not ref_id:
+            return False
+        await self.db.execute(
+            "INSERT OR IGNORE INTO asset_index(id, challenge_id, asset, ref_type, ref_id, created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (new_id("asset_"), challenge_id, clean, ref_type, ref_id, _now_iso()),
+        )
+        return True
+
+    async def list(self, challenge_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        rows = await self.db.fetchall(
+            "SELECT * FROM asset_index WHERE challenge_id=? ORDER BY asset ASC, created_at ASC LIMIT ?",
+            (challenge_id, max(1, int(limit))),
+        )
+        return [
+            {
+                "id": str(r["id"]),
+                "asset": str(r["asset"]),
+                "refType": str(r["ref_type"]),
+                "refId": str(r["ref_id"]),
+                "createdAt": r.get("created_at"),
+            }
+            for r in rows
+        ]
+
+    async def coverage(self, challenge_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """按资产聚合覆盖度：idea / memory / trace 引用计数 + 是否有 fact。"""
+        rows = await self.db.fetchall(
+            "SELECT ai.asset AS asset, ai.ref_type AS ref_type, COUNT(*) AS n "
+            "FROM asset_index ai WHERE ai.challenge_id=? "
+            "GROUP BY ai.asset, ai.ref_type ORDER BY ai.asset ASC",
+            (challenge_id,),
+        )
+        by_asset: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            asset = str(row["asset"])
+            item = by_asset.setdefault(
+                asset,
+                {
+                    "asset": asset,
+                    "ideas": 0,
+                    "todos": 0,
+                    "memories": 0,
+                    "traces": 0,
+                    "factMemories": 0,
+                },
+            )
+            kind = str(row["ref_type"])
+            if kind == "idea":
+                item["ideas"] = int(row["n"])
+            elif kind == "todo":
+                item["todos"] = int(row["n"])
+            elif kind == "memory":
+                item["memories"] = int(row["n"])
+            elif kind == "trace":
+                item["traces"] = int(row["n"])
+        if by_asset:
+            fact_rows = await self.db.fetchall(
+                "SELECT ai.asset AS asset, COUNT(*) AS n FROM asset_index ai "
+                "JOIN memories m ON m.id=ai.ref_id "
+                "WHERE ai.challenge_id=? AND ai.ref_type='memory' AND m.kind='fact' "
+                "GROUP BY ai.asset",
+                (challenge_id,),
+            )
+            for fact_row in fact_rows:
+                item = by_asset.get(str(fact_row["asset"]))
+                if item is not None:
+                    item["factMemories"] = int(fact_row["n"])
+        result = list(by_asset.values())
+        for item in result:
+            if item["factMemories"]:
+                item["status"] = "verified"
+            elif item["traces"] or item["memories"]:
+                item["status"] = "scouted"
+            else:
+                item["status"] = "unstaked"
+        result.sort(key=lambda x: (x["status"] == "verified", x["asset"]))
+        return result[: max(1, int(limit))]
+
+
+def _normalize_todo(row: dict[str, Any]) -> dict[str, Any]:
+    deps = _loads(row.get("depends_on"), [])
+    return {
+        "id": str(row["id"]),
+        "challengeId": str(row.get("challenge_id") or ""),
+        "content": str(row.get("content") or ""),
+        "status": str(row.get("status") or "pending"),
+        "dependsOn": [str(d) for d in deps] if isinstance(deps, list) else [],
+        "asset": str(row.get("asset") or ""),
+        "ideaId": str(row.get("idea_id") or ""),
+        "position": int(row.get("position") or 0),
+        "createdAt": row.get("created_at"),
+        "updatedAt": row.get("updated_at"),
+    }
+
+
+def _normalize_trace(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "challengeId": str(row.get("challenge_id") or ""),
+        "solverRunId": str(row.get("solver_run_id") or ""),
+        "kind": str(row.get("kind") or "observation"),
+        "summary": str(row.get("summary") or ""),
+        "detail": str(row.get("detail") or ""),
+        "asset": str(row.get("asset") or ""),
+        "createdAt": row.get("created_at"),
+    }
+
+
 __all__ = [
+    "AssetIndexRepo",
     "AttachmentRepo",
     "ChallengeRepo",
     "ChallengeSessionRepo",
+    "ChallengeTodoRepo",
     "ConversationRepo",
     "ExecutionRepo",
     "FactRepo",
@@ -1981,6 +2426,7 @@ __all__ = [
     "Repos",
     "RunRepo",
     "SolverRunRepo",
+    "SolverTraceRepo",
     "TraceRepo",
     "new_id",
 ]

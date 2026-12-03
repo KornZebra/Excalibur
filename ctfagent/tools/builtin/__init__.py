@@ -105,16 +105,37 @@ def _ledger_tool_definitions() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="idea_upsert",
-            short_description="声明一个方向假设（挑战级账本；同文本去重）",
+            short_description="声明一个方向假设（挑战级账本；同文本/同义去重）",
             description=(
                 "Idea = 「接下来该往哪走」的可验证假设，是系统调度的依据。"
                 "text 必须一句写清「假设什么 + 如何验证」，例如「/login 的 u 参数存在字符串拼接注入」。"
+                "必须同时给出 hypothesis（可被证伪的判断）、verify_method（怎么验证）、"
+                "expected_evidence（看到什么算成立）——缺字段会被拒绝，"
+                "因为这三项决定它能否被去重、被续派、被后续 Solver 接手。"
+                "系统会做确定性去重：与已有方向高度相似时**不会新建**，而是返回已有方向。"
                 "只声明方向，不要在这里写结论（结论用 memory_write）。"
             ),
             parameters=_schema(
                 {
                     "text": _s("一句可验证的假设/方向（必填）"),
-                    "idea_id": _s("可选：指定已有 idea id 做幂等确认"),
+                    "hypothesis": _s("可被证伪的判断：为什么你相信它成立（必填）"),
+                    "verify_method": _s("验证方式：具体命令/请求形态，一条就够（必填）"),
+                    "expected_evidence": _s("成立判据：期望看到的 flag/回显/报错特征（必填）"),
+                    "idea_id": _s("可选：指定已有 idea id 做幂等补充（补字段/补依赖）"),
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "前置依赖：idea:<id> / todo:<id> / fact:<关键词>。"
+                            "全部满足后 Dispatcher 才会派发该方向（避免串行利用链被打乱）"
+                        ),
+                    },
+                    "parent_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：本条方向由哪些 fact/idea 综合而来（血缘，用于深度优先调度）",
+                    },
+                    "asset": _s("可选：锚定的目标资产（端点/主机/文件），用于去重与覆盖度视图"),
                 },
                 ["text"],
             ),
@@ -126,15 +147,29 @@ def _ledger_tool_definitions() -> list[ToolDefinition]:
             name="idea_transition",
             short_description="推进 Idea 状态（verified/failed 会自动写 fact/failure Memory）",
             description=(
-                "状态机：pending → testing → verified|failed|skipped（终态不可再转）。"
+                "状态机：pending → testing → verified|failed|exhausted|blocked|stopped|skipped。"
                 "转 testing 需先认领（Dispatcher 派发时自动认领）。"
                 "转 verified/failed 必须给 evidence_summary，系统会自动联动写入对应的 fact/failure Memory。"
+                "「没走通」与「没探完」必须分开：确认此路不通 → failed（写清排除路径）；"
+                "预算/超时被掐断、还想继续 → exhausted；基础设施/模型故障 → blocked；人工停止 → stopped。"
+                "后三者会被调度器自动重派（受重试预算约束），所以不要把没探完写成 failed。"
                 "任务结束前必须收尾你认领的 Idea。"
             ),
             parameters=_schema(
                 {
                     "idea_id": _s("Idea id"),
-                    "status": _s("目标状态", enum=["testing", "verified", "failed", "skipped"]),
+                    "status": _s(
+                        "目标状态",
+                        enum=[
+                            "testing",
+                            "verified",
+                            "failed",
+                            "exhausted",
+                            "blocked",
+                            "stopped",
+                            "skipped",
+                        ],
+                    ),
                     "evidence_summary": _s(
                         "证据/说明：verified 写如何验证成功；failed 写已排除的路径（必填）"
                     ),
@@ -152,12 +187,23 @@ def _ledger_tool_definitions() -> list[ToolDefinition]:
                 "Memory 是追加式的「已发生/已确认」，不可改写历史条目。"
                 "kind=fact 确认事实；evidence 证据要点；failure 此路不通（防重复踩坑）；note 观察线索。"
                 "hint 属于人类提示，模型无权写入。summary 一行写清「什么+在哪+如何验证」，细节放 body。"
+                "必须诚实标注 confidence：真看到了用 observed（并给 evidence），"
+                "靠推断用 inferred（inferred 不能单独支撑 verified）。"
+                "一个方向默认只写一条 fact，其余并进 body；不要换个措辞重记已有结论。"
             ),
             parameters=_schema(
                 {
                     "kind": _s("类型", enum=["fact", "evidence", "failure", "note"]),
                     "summary": _s("一行摘要：什么 + 在哪 + 如何验证"),
                     "body": _s("完整细节（不占上下文，需要时 blackboard_query 取回）"),
+                    "asset": _s("可选：该事实指向的目标资产（端点/主机/文件）"),
+                    "confidence": _s(
+                        "置信度：observed=实际观测到 / inferred=据现象推断（默认 observed）",
+                        enum=["observed", "inferred"],
+                    ),
+                    "evidence": _s(
+                        "一行证据：命令 + 最关键的一两行输出（压缩时会被保留，observed 必填最佳实践）"
+                    ),
                 },
                 ["kind", "summary"],
             ),
@@ -181,7 +227,17 @@ def _ledger_tool_definitions() -> list[ToolDefinition]:
                         "description": "按 Memory 类型过滤，如 [failure, hint]",
                     },
                     "status": _s(
-                        "按 Idea 状态过滤", enum=["pending", "testing", "verified", "failed", "skipped"]
+                        "按 Idea 状态过滤",
+                        enum=[
+                            "pending",
+                            "testing",
+                            "verified",
+                            "failed",
+                            "exhausted",
+                            "blocked",
+                            "stopped",
+                            "skipped",
+                        ],
                     ),
                     "limit": _i("最多返回条数，默认 20"),
                     "include_body": _b("是否返回 body 全文（默认 false）"),
@@ -189,6 +245,96 @@ def _ledger_tool_definitions() -> list[ToolDefinition]:
                 },
             ),
             handler=idea_tools.blackboard_query,
+            category="blackboard",
+            always_expose=True,
+        ),
+        # ---- v11：ARTEX 三机制（过程痕迹 / 持久 todo / 资产覆盖度）----
+        ToolDefinition(
+            name="trace_note",
+            short_description="记录过程痕迹（未升级为 fact 的观察，其他 Solver 可检索）",
+            description=(
+                "用于留下尚未确认、但对后续方向有价值的观察（试了什么、看到什么、在哪复现）。"
+                "trace 不会进入事实账本，也不会自动参与调度；确认后仍须用 memory_write 写 fact。"
+            ),
+            parameters=_schema(
+                {
+                    "summary": _s("一行写清：观察到什么 + 在哪 + 如何复现（必填）"),
+                    "kind": _s("类型：observation / hypothesis / deadend", enum=["observation", "hypothesis", "deadend"]),
+                    "detail": _s("完整细节（可选，不占上下文）"),
+                    "asset": _s("可选：目标资产锚点"),
+                },
+                ["summary"],
+            ),
+            handler=idea_tools.trace_note,
+            category="blackboard",
+            always_expose=True,
+        ),
+        ToolDefinition(
+            name="trace_search",
+            short_description="检索其他 Solver 的过程痕迹（默认排除自己，避免重复侦察）",
+            description="按关键词/资产检索当前题目的过程痕迹；返回内容未经确认，需自行验证。",
+            parameters=_schema(
+                {
+                    "query": _s("关键词（匹配 summary/detail）"),
+                    "asset": _s("按资产锚点过滤（模糊匹配）"),
+                    "limit": _i("返回条数，默认 8，最多 20"),
+                    "include_self": _b("是否包含本 Solver 自己写的痕迹（默认 false）"),
+                }
+            ),
+            handler=idea_tools.trace_search,
+            category="blackboard",
+            always_expose=True,
+        ),
+        ToolDefinition(
+            name="todo_upsert",
+            short_description="写入按题持久的 todo 节点（依赖满足后相关 Idea 才会被派发）",
+            description=(
+                "与会话级 write_todos 不同：本工具写入挑战级持久计划，跨 Solver 可见。"
+                "depends_on 支持 todo:<id> / idea:<id> / fact:<关键词>；"
+                "前置 todo 标记 completed 后，依赖它的 Idea 才可能被 Dispatcher 派发。"
+            ),
+            parameters=_schema(
+                {
+                    "content": _s("这一步要完成什么（必填）"),
+                    "id": _s("可选：已有 todo id，传入即更新"),
+                    "status": _s("pending / in_progress / completed / blocked", enum=["pending", "in_progress", "completed", "blocked"]),
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "前置依赖列表（todo:<id> / idea:<id> / fact:<关键词>）",
+                    },
+                    "asset": _s("可选：目标资产锚点"),
+                    "idea_id": _s("可选：关联 Idea id"),
+                },
+                ["content"],
+            ),
+            handler=idea_tools.todo_upsert,
+            category="blackboard",
+            always_expose=True,
+        ),
+        ToolDefinition(
+            name="todo_query",
+            short_description="查看按题持久的 todo 链（状态 + 依赖 + 资产）",
+            description="开工前先看持久计划，避免多轮 Solver 互相覆盖或重复劳动。",
+            parameters=_schema(
+                {
+                    "status": _s("可选：按状态过滤"),
+                    "limit": _i("最多返回条数，默认 30"),
+                }
+            ),
+            handler=idea_tools.todo_query,
+            category="blackboard",
+            always_expose=True,
+        ),
+        ToolDefinition(
+            name="coverage_query",
+            short_description="查看目标资产覆盖度（已侦察/已验证/未触碰）",
+            description=(
+                "按 asset 聚合 Idea / todo / Memory / trace 的引用数，识别尚未覆盖的目标，"
+                "减少重复侦察。需要先在写入类工具里传 asset 参数建立锚点。"
+            ),
+            parameters=_schema({"limit": _i("最多返回资产数，默认 30")}),
+            handler=idea_tools.coverage_query,
             category="blackboard",
             always_expose=True,
         ),

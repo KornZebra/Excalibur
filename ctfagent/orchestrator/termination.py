@@ -151,6 +151,9 @@ class TerminationEvaluator:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        #: v12：每题的"认知指纹"与"连续静止次数"（判"枯竭"必须**连续两次**无新认知）
+        self._fingerprint: dict[str, tuple[int, int, int, int]] = {}
+        self._settled_streak: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     def evaluate(self, snapshot: ChallengeSnapshot) -> TerminationVerdict | None:
@@ -168,21 +171,56 @@ class TerminationEvaluator:
             return TerminationVerdict.EXHAUSTED
         return None
 
+    @property
+    def terminal_states_v2(self) -> bool:
+        return bool(getattr(self.config.solver, "terminal_states_v2", False))
+
     def _graph_settled(self, snapshot: ChallengeSnapshot) -> bool:
         """图静止：图**动过**、无未收敛 Idea、无运行中 Solver、且完成过至少 N 次正向推进。
 
         ``advanced > 0`` 这一项很关键：否则"刚启动、还没派发任何 Solver"的空账本会被
         立刻判成 EXHAUSTED（``min_advances_before_exhausted=0`` 时尤其危险）。
+
+        v12（``solver.terminal_states_v2``）追加两个必要条件——这是"提前判死"的根治：
+
+        1. **没有可重派的方向**：``exhausted/blocked`` 且重派预算没用完的方向还躺在池外，
+           必须等 Policy 重派，不能判"图静止"；
+        2. **连续 N 次没有新认知**：无方向 + 无 running 只说明"这一瞬间没有活干"，
+           不等于"探索结束"。只有认知指纹（facts/hints/memories/收敛方向数）连续
+           ``settled_confirmations`` 次不变，才允许 EXHAUSTED。
+
+        关闭开关时完全退回 v11 判定（可秒级回滚）。
         """
         min_advances = max(0, int(self.config.termination.min_advances_before_exhausted))
         # bootstrap 也算一次推进：否则"bootstrap 跑完但没产出任何 Idea/fact"的账本会卡住不终止
         advanced = snapshot.bootstraps_done + snapshot.explores_done + snapshot.reasons_done
-        return (
+        settled = (
             advanced > 0
             and not snapshot.open_ideas
             and snapshot.running_count == 0
             and advanced >= max(1, min_advances)
         )
+        if not settled:
+            # 一旦重新有活干/有新方向，静止计数清零（避免"抖动两次就判死"）
+            self._settled_streak[snapshot.challenge_id] = 0
+            return False
+        if not self.terminal_states_v2:
+            return True
+        if snapshot.retryable_ideas:
+            self._settled_streak[snapshot.challenge_id] = 0
+            return False
+        fingerprint = snapshot.knowledge_fingerprint
+        changed = self._fingerprint.get(snapshot.challenge_id) != fingerprint
+        if changed:
+            # 第一次见到这个指纹＝建立基线，本身就说明"刚有认知变化"
+            self._fingerprint[snapshot.challenge_id] = fingerprint
+            self._settled_streak[snapshot.challenge_id] = 1
+        else:
+            self._settled_streak[snapshot.challenge_id] = (
+                self._settled_streak.get(snapshot.challenge_id, 0) + 1
+            )
+        required = max(1, int(getattr(self.config.termination, "settled_confirmations", 2) or 1))
+        return self._settled_streak[snapshot.challenge_id] >= required
 
     @staticmethod
     def describe(verdict: TerminationVerdict, snapshot: ChallengeSnapshot | None = None) -> str:

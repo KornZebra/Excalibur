@@ -242,7 +242,11 @@ class AgentConfig(BaseModel):
     tool_wait_timeout_seconds: int = 120
     no_output_timeout_seconds: int = 300
     max_concurrent_tools: int = 8
-    max_tool_result_bytes: int = 12_000
+    #: v13：单条工具结果上限（30KB，对齐 ARTEX）。超限落盘 + read_file 分页取回，
+    #: 减少"截断→重跑一遍命令"的浪费
+    max_tool_result_bytes: int = 30_000
+    #: v13：同一轮的**连续只读**工具并发执行（写类仍串行，结果按发起顺序回填）
+    parallel_readonly_tools: bool = True
     workspace_root: str = "workspace"
     max_history_messages: int = 120
     tool_search_enabled: bool = False
@@ -311,7 +315,8 @@ class MultiAgentConfig(BaseModel):
     enabled: bool = True
     default_orchestration: Literal["deep", "plan_execute"] = "deep"
     max_concurrent_sub_agents: int = 4
-    #: roles=v1 deep 编排（交互对话）；blackboard=v2 自主解题（无编排者 LLM，调度外置）
+    #: roles=v1 deep 编排（交互对话，默认）；blackboard=v2 自主解题（无编排者 LLM，调度外置）
+    #: v2 调度能力保留，但默认入口是对话；需要自主解题时在配置页显式切到 blackboard。
     mode: Literal["roles", "blackboard"] = "roles"
 
 
@@ -331,7 +336,11 @@ class RendererV2Config(BaseModel):
     budget_tokens: int = 3_000
     idea_top: int = 6
     memory_top: int = 6
-    handoff_max_chars: int = 900
+    handoff_max_chars: int = 2400
+    #: v14：上下文里的 Memory 按来源方向轮转取样（避免同一方向的琐碎结论挤掉其他方向）
+    diversify_memories: bool = True
+    #: v14：上下文里的 Memory 按来源方向轮转取样（避免同一方向的琐碎结论挤掉其他方向）
+    diversify_memories: bool = True
 
 
 class StateV2Config(BaseModel):
@@ -339,6 +348,15 @@ class StateV2Config(BaseModel):
 
     enabled: bool = True
     renderer: RendererV2Config = Field(default_factory=RendererV2Config)
+    # ---- v12 意图契约 v2（关闭后 idea_upsert 退回 v11 的"只存 text"）----
+    #: 启用结构化契约 + 确定性去重
+    intent_contract: bool = True
+    #: 缺 hypothesis/verify_method/expected_evidence 时直接拒绝（False = 只提示不拒绝）
+    intent_contract_strict: bool = True
+    #: 相似度 ≥ 该值且资产兼容 → 不再新建（判为同一方向）
+    dedupe_threshold: float = 0.85
+    #: 相似度落在 [review, reject) → 允许新建但强制记血缘（复核关系）
+    dedupe_review_threshold: float = 0.6
 
 
 class SolverConfig(BaseModel):
@@ -351,6 +369,18 @@ class SolverConfig(BaseModel):
     max_conclude_iterations: int = 2
     #: 无新 Memory 的宽限期：软超时后先提醒，再宽限一轮才停止
     grace_minutes: int = 5
+
+    # ---- v12 终态语义与重派（terminal_states_v2=False 时完全退回 v11）----
+    #: 扩展 exhausted/blocked/stopped 终态，并让终止门要求"连续无新认知"
+    terminal_states_v2: bool = True
+    #: 单条方向的尝试上限（含首次）：掐断/故障后最多再派 max_attempts-1 次
+    retry_max_attempts: int = 2
+    #: blocked（外部故障）重投前的退避窗（秒）
+    retry_backoff_seconds: int = 120
+    #: 预算命中后进入"结算阶段"（工具收缩为账本+只读）而非直接判失败
+    settlement_v2: bool = True
+    #: 结算阶段允许的轮数
+    settlement_turns: int = 8
 
     # ---- M1 租约（0 = 关闭，退回原有 soft_timeout 启发式，可秒级回滚）----
     #: 租约续约周期（秒）；应 ≤ lease_ttl_seconds / 3
@@ -374,12 +404,38 @@ class DispatcherConfig(BaseModel):
     #: M4：reason 触发改用图指纹（memories 数 / hints 数 / 是否有 open ideas）；
     #: False 时退回旧的 last_task_type 启发式（可秒级回滚）
     reason_by_fingerprint: bool = True
+    #: v12：R1c/R1d/R6a/R6b/R7（深度优先/同资产限流/续派/重投/必产地板）；
+    #: False 时行为与 v11 完全一致（可秒级回滚）
+    rules_v2: bool = True
+    #: 同一个 asset 上允许同时在跑的方向数上限（超出的候选降权）
+    asset_parallel_limit: int = 2
+    #: R7 必产地板按题最多触发次数（防止无休止 reason 空转烧 token）
+    floor_max_attempts: int = 2
+    #: v15：跨题经验自举（结束时确定性提炼 → 开局按题型严格匹配后注入）
+    lesson_reuse: bool = True
+    #: 单次 bootstrap 最多注入几条经验（多则干扰判断）
+    lesson_top: int = 3
+    #: 题型匹配阈值（字符 2-gram 覆盖率）：低于此值视为"不同题型"，宁可不给经验
+    lesson_match_threshold: float = 0.3
+    #: v13：Solver 结束即唤醒控制回路（而不是等满 interval）；False 退回纯轮询
+    trigger_on_solver_done: bool = True
+    #: v13：唤醒后的合并窗口（毫秒）。多个 Solver 同时结束时只决策一次，
+    #: 与 ARTEX 的 800ms debounce 同构；0 = 不合并（立即决策）
+    debounce_ms: int = 600
+    #: v14：账本出现新结论（fact / verified）时立即唤醒控制回路的最小间隔（秒）。
+    #: 新 fact 可能解锁依赖它的方向，不必等 Solver 跑完；0 = 关闭该唤醒（只按结束事件唤醒）
+    ledger_wake_min_seconds: float = 3.0
 
 
 class TerminationConfig(BaseModel):
     default_time_budget_minutes: int = 120
     #: 无 pending/testing Idea 且无运行中 Solver、且已完成过 explore 时判定 EXHAUSTED
     min_advances_before_exhausted: int = 1  # 至少完成过一次正向推进（explore/reason）才可能判定"图静止"
+    #: v12：判 EXHAUSTED 还要求"认知指纹（facts/hints/memories/收敛方向）连续 N 次不变"
+    settled_confirmations: int = 2
+    #: v14：目标量化验收——题目要求多个 flag 时，拿够目标数才判 SUCCESS（False = 旧行为：
+    #: 任意一个已验证 flag 即成功）。只有"目标数 > 1"时会改变判定，单 flag 题不受影响
+    quantified_goal: bool = True
 
 
 class ObserverJudgeConfig(BaseModel):
@@ -397,6 +453,14 @@ class ObserverConfig(BaseModel):
     repeat_tool_threshold: int = 3
     no_progress_minutes: int = 8
     failure_similarity_threshold: float = 0.6
+    #: v13：把"提醒"升级为"可执行的方向修正"（system 级注入：禁止重复命令 / 前提已被排除）。
+    #: False 时退回 v12 行为——只发提醒，不改做法
+    steer_actions: bool = True
+    #: 每个 Solver 在冷却窗内最多被纠偏几次（方向修正是强指令，避免刷屏压制模型自主性）
+    steer_max_per_solver: int = 3
+    #: v13：D5 触发阈值——账本里的新 failure 与本 Solver 方向的相似度（sim 与 containment 取大）
+    #: 达到此值即视为"前提被推翻"。0.62 是实测分界：同义复述 ≈0.66，无关文本 ≈0.0
+    disproof_similarity_threshold: float = 0.62
 
 
 class ChallengeConfig(BaseModel):
@@ -422,12 +486,26 @@ class DockerWorkerConfig(BaseModel):
 
 
 class KnowledgeConfig(BaseModel):
-    enabled: bool = False
+    """本地 BM25 技巧库（语料 ``skills/**.md``，零外部依赖、零网络）。
+
+    v16：默认开启。开启后有两个消费点：
+    1. ``search_knowledge_base`` 工具——Worker 在"经验不足"时主动检索；
+    2. bootstrap **预注入**——开局就把最相关的 1~2 段方法论塞给 Worker，
+       省掉"先检索一次"的一轮往返（见 ``bootstrap_inject``）。
+    """
+
+    enabled: bool = True
     corpus_dir: str = "skills"
     index_path: str = "data/knowledge.jsonl"
     top_k: int = 5
     chunk_size: int = 800
     chunk_overlap: int = 120
+    #: v16：bootstrap 时把与题目最相关的片段预先注入交接包（省一轮检索往返）
+    bootstrap_inject: bool = True
+    #: 预注入的片段数（多则挤占交接包预算，2 条足够点出方向）
+    bootstrap_top: int = 2
+    #: 预注入内容在交接包里占用的字符上限
+    bootstrap_max_chars: int = 1200
 
 
 class VisionConfig(BaseModel):

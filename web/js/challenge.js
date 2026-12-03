@@ -38,6 +38,8 @@
     transitions: {},      // ideaId -> [{from,to,by,ts}]
     decisions: [],
     reminders: [],
+    todos: [],
+    coverage: [],
     streaming: false,
     stopping: false,      // 已请求停止、等待归档（期间禁用启动/停止）
     terminated: false,    // 会话已归档（自动刷新跳过）
@@ -75,14 +77,21 @@
     testing: 'info',
     verified: 'ok',
     failed: 'danger',
-    skipped: 'muted'
+    skipped: 'muted',
+    // v12：可重派终态单独着色（不并入 failed，避免把"还能救"看成"已排除"）
+    exhausted: 'warn',
+    blocked: 'warn',
+    stopped: 'muted'
   };
   var STATUS_TEXT = {
     pending: '待验证',
     testing: '验证中',
     verified: '已验证',
     failed: '已排除',
-    skipped: '已跳过'
+    skipped: '已跳过',
+    exhausted: '已掐断·可续派',
+    blocked: '故障中断·可重投',
+    stopped: '已停止'
   };
   var KIND_TONE = { hint: 'ok', failure: 'danger', fact: 'info', evidence: 'info', note: 'muted' };
   var KIND_TEXT = { hint: '人类提示', failure: '失败', fact: '事实', evidence: '证据', note: '备注' };
@@ -230,12 +239,47 @@
     });
   }
 
+  function renderExtras() {
+    var todoBox = refs.todoBox;
+    var coverageBox = refs.coverageBox;
+    if (!todoBox || !coverageBox) return;
+    clear(todoBox);
+    clear(coverageBox);
+    var todos = board.todos || [];
+    if (!todos.length) {
+      todoBox.appendChild(el('div', 'board-empty', '暂无持久 todo。bootstrap / worker 可用 todo_upsert 建立依赖链。'));
+    } else {
+      todos.slice(0, 12).forEach(function (todo) {
+        var row = el('div', 'extra-row');
+        row.appendChild(el('span', 'chip ' + (todo.status === 'completed' ? 'chip-ok' : 'chip-warn'), todo.status || 'pending'));
+        row.appendChild(el('span', 'extra-text', (todo.content || '').slice(0, 90)));
+        if (todo.dependsOn && todo.dependsOn.length) {
+          row.appendChild(el('span', 'extra-meta', '← ' + todo.dependsOn.slice(0, 2).join(',')));
+        }
+        todoBox.appendChild(row);
+      });
+    }
+    var coverage = board.coverage || [];
+    if (!coverage.length) {
+      coverageBox.appendChild(el('div', 'board-empty', '暂无资产锚点。写入 Idea/Memory/Trace 时传 asset 即可生成覆盖度。'));
+    } else {
+      coverage.slice(0, 12).forEach(function (item) {
+        var row = el('div', 'extra-row');
+        row.appendChild(el('span', 'chip ' + (item.status === 'verified' ? 'chip-ok' : item.status === 'scouted' ? 'chip-info' : 'chip-muted'), item.status || 'unknown'));
+        row.appendChild(el('span', 'extra-text', (item.asset || '').slice(0, 60)));
+        row.appendChild(el('span', 'extra-meta', 'facts=' + (item.factMemories || 0) + ' traces=' + (item.traces || 0)));
+        coverageBox.appendChild(row);
+      });
+    }
+  }
+
   function renderAll() {
     renderTop();
     renderIdeas();
     renderSolvers();
     renderMemories();
     renderDecisions();
+    renderExtras();
   }
 
   /* ------------------------------ 数据 ------------------------------ */
@@ -268,6 +312,8 @@
     board.ideas = (snapshot && snapshot.ideas) || [];
     board.memories = (snapshot && snapshot.memories) || [];
     board.solverRuns = (snapshot && snapshot.solverRuns) || [];
+    board.todos = (snapshot && snapshot.todos) || [];
+    board.coverage = (snapshot && snapshot.assetCoverage) || [];
     // 会话已归档 → 停止自动刷新（状态不会再变化）；再次启动时由 start() 复位
     var liveState = ((snapshot && snapshot.live) || {}).state || ((snapshot && snapshot.session) || {}).status || '';
     if (liveState === 'terminated' || liveState === 'aborted') {
@@ -326,8 +372,13 @@
         refresh();
         break;
       case 'efficiency_reminder':
-        board.reminders.push({ rule: payload.rule, reason: payload.reason, ts: ts });
-        pushSolverEvent(payload.solverRunId, '⚑ Observer/' + (payload.rule || '') + '：' + (payload.reason || ''));
+        board.reminders.push({
+          rule: payload.rule, reason: payload.reason, ts: ts, kind: payload.kind || ''
+        });
+        // v13：方向修正（steer）与普通提醒分开显示——前者是"本轮必须改变做法"
+        pushSolverEvent(payload.solverRunId,
+          (payload.kind === 'steer' ? '➤ 方向修正/' : '⚑ Observer/')
+          + (payload.rule || '') + '：' + (payload.reason || ''));
         renderTop();
         break;
       case 'hint_added':
@@ -473,6 +524,8 @@
     board.transitions = {};
     board.decisions = [];
     board.reminders = [];
+    board.todos = [];
+    board.coverage = [];
     board.stopping = false;
     board.terminated = false;
     updateButtons();
@@ -599,10 +652,25 @@
     decisionsBox.appendChild(decisions);
     view.appendChild(decisionsBox);
 
+    var extras = el('div', 'board-extras');
+    var todoCol = el('section', 'board-extra-col');
+    todoCol.appendChild(el('h3', 'board-col-title', '持久 todo 链（按题共享）'));
+    var todoBox = el('div', 'extra-list');
+    todoCol.appendChild(todoBox);
+    var coverageCol = el('section', 'board-extra-col');
+    coverageCol.appendChild(el('h3', 'board-col-title', '资产覆盖度（避免重复侦察）'));
+    var coverageBox = el('div', 'extra-list');
+    coverageCol.appendChild(coverageBox);
+    extras.appendChild(todoCol);
+    extras.appendChild(coverageCol);
+    view.appendChild(extras);
+
     refs.ideas = ideas;
     refs.solvers = solvers;
     refs.memories = memories;
     refs.decisions = decisions;
+    refs.todoBox = todoBox;
+    refs.coverageBox = coverageBox;
 
     renderAll();
     updateButtons();

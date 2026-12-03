@@ -32,7 +32,7 @@ class RenderBudget:
     budget_tokens: int = 3_000
     idea_top: int = 6
     memory_top: int = 6
-    handoff_max_chars: int = 900
+    handoff_max_chars: int = 2400
 
     def normalized(self) -> RenderBudget:
         return RenderBudget(
@@ -58,6 +58,10 @@ class RenderInputs:
     #: M2：idea_id → 来源 memory id 列表（因果边，渲染时显示 ← f3+f9）
     idea_sources: dict[str, list[str]] = field(default_factory=dict)
     observer_reminders: list[str] = field(default_factory=list)
+    #: v11：按题持久 todo 链（跨 Solver 可见，避免重复劳动）
+    todos: list[dict[str, Any]] = field(default_factory=list)
+    #: v11：资产覆盖度（哪些端点已侦察/已验证）
+    asset_coverage: list[dict[str, Any]] = field(default_factory=list)
     flag_pattern: str = ""
     time_remaining_minutes: float | None = None
     elapsed_minutes: float | None = None
@@ -75,9 +79,17 @@ def _idea_line(
 ) -> tuple[str, int]:
     """渲染一条 Idea，返回 ``(文本, 丢弃优先级)``。M2 起带因果来源前缀。"""
     status = str(idea.get("status") or "pending")
-    badge = {"pending": "待验证", "testing": "进行中", "verified": "已验证", "failed": "已排除"}.get(
-        status, status
-    )
+    badge = {
+        "pending": "待验证",
+        "testing": "进行中",
+        "verified": "已验证",
+        "failed": "已排除",
+        # v12：区分"这次没探成"与"这条路走不通"，避免模型把可续派的方向当死路
+        "exhausted": "已掐断·可续派",
+        "blocked": "故障中断·可重投",
+        "stopped": "已停止",
+        "skipped": "已跳过",
+    }.get(status, status)
     claimed = idea.get("claimedBy")
     if idea.get("id") == own_idea_id:
         badge += "·我的"
@@ -88,6 +100,17 @@ def _idea_line(
         text = text[:157] + "…"
     origin = f" ← {'+'.join(sources[:3])}" if sources else ""
     return f"- [{badge}]{origin} {text}", 0 if status == "pending" else 1
+
+
+def _confidence_tag(memory: dict[str, Any]) -> str:
+    """v12：只给**推断**项加标记（observed 保持原格式，避免历史输出/测试漂移）。
+
+    模型在长 run 后段最容易犯的错，是把"推断"当成"看到"。渲染时把推断项显式标出来，
+    比在提示词里反复强调有效得多。
+    """
+    if str(memory.get("confidence") or "observed") == "inferred":
+        return "（推断，未观测）"
+    return ""
 
 
 def _memory_line(memory: dict[str, Any]) -> tuple[str, int]:
@@ -103,7 +126,7 @@ def _memory_line(memory: dict[str, Any]) -> tuple[str, int]:
     if len(summary) > 200:
         summary = summary[:197] + "…"
     origin = f" (from {memory['fromIdeaId']})" if memory.get("fromIdeaId") else ""
-    return f"- [{badge}]{origin} {summary}", _KIND_DROP_ORDER.get(kind, 2)
+    return f"- [{badge}]{_confidence_tag(memory)}{origin} {summary}", _KIND_DROP_ORDER.get(kind, 2)
 
 
 def render_delta(memories: list[dict[str, Any]], *, limit: int = 3) -> str:
@@ -122,7 +145,7 @@ def render_delta(memories: list[dict[str, Any]], *, limit: int = 3) -> str:
         if len(summary) > 120:
             summary = summary[:117] + "…"
         origin = f" ← {memory['fromIdeaId']}" if memory.get("fromIdeaId") else ""
-        lines.append(f"- {memory.get('id')} [{badge}]{origin} {summary}")
+        lines.append(f"- {memory.get('id')} [{badge}]{_confidence_tag(memory)}{origin} {summary}")
     return "\n".join(lines)
 
 
@@ -166,7 +189,9 @@ def _output_requirements() -> list[str]:
     return [
         "",
         "[输出要求] 本任务结束前必须完成两件事，缺一不可：",
-        "1. 用 idea_transition 收尾你认领的 Idea（走通→verified，受阻→failed 并写明已排除的路径）；",
+        "1. 用 idea_transition 收尾你认领的 Idea：走通→verified；确认此路不通→failed（写明已排除的路径）；"
+        "只是被预算/超时掐断、仍有下文→exhausted；基础设施/模型故障→blocked。"
+        "**不要把没探完写成 failed**——failed 是终态，写错会丢掉这条路线。",
         "2. 至少用 memory_write 沉淀一条本次任务唯一确定的结论（成功→fact；受阻→failure）。",
         "结论只写一行 summary；完整细节放 body，需要时用 blackboard_query 取回。",
     ]
@@ -179,7 +204,7 @@ def render_worker_context(
     budget_tokens: int = 3_000,
     idea_top: int = 6,
     memory_top: int = 6,
-    handoff_max_chars: int = 900,
+    handoff_max_chars: int = 2400,
     inputs: RenderInputs | None = None,
 ) -> str:
     """渲染 Worker 每轮的状态块（保证不超过 ``budget_tokens``）。
@@ -245,6 +270,25 @@ def render_worker_context(
             lines.extend(text for text, _, _ in memory_items)
         else:
             lines.append("- （暂无 Memory：每确认一条新认知立即 memory_write）")
+        if data.todos:
+            lines.append("")
+            lines.append("[持久 todo 链]（按题共享，完成前置后再推进后续）")
+            for todo in data.todos[:5]:
+                deps = todo.get("dependsOn") or []
+                lines.append(
+                    f"- {todo.get('id', '')} [{todo.get('status', 'pending')}] "
+                    f"{str(todo.get('content') or '')[:90]}"
+                    + (f" ← {','.join(str(d) for d in deps[:2])}" if deps else "")
+                )
+        if data.asset_coverage:
+            lines.append("")
+            lines.append("[资产覆盖度]（避免重复侦察）")
+            for item in data.asset_coverage[:5]:
+                lines.append(
+                    f"- {str(item.get('asset') or '')[:60]} "
+                    f"[{item.get('status', 'unknown')}] "
+                    f"facts={item.get('factMemories', 0)} traces={item.get('traces', 0)}"
+                )
         if reminder_items:
             lines.append("")
             lines.append("[Observer 提醒]（系统检测到效率问题，请调整策略）")

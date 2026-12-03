@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctf-agent"
-version = "1.0.2"
+version = "1.1.0"
 description = "CTF-Agent：以 LLM 为大脑、MCP 风格工具为手脚的 CTF 自主解题智能体平台（仅限 CTF 竞赛/自建靶场/已授权环境）"
 readme = "README.md"
 requires-python = ">=3.11"
