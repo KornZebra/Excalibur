@@ -3,7 +3,7 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 所有机制类改动均带独立开关，关闭即退回旧行为，升级不需要改配置。
 
-## [Unreleased]
+## [1.2.0] - 2026-12-25
 
 ### 新增 · 登录鉴权与赛博风格登录页
 
