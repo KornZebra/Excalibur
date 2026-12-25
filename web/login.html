@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#e2e7ee">
+<meta name="robots" content="noindex">
+<title>登录 · 湖中剑 Excalibur</title>
+<link rel="icon" type="image/png" href="/logo.png">
+<script>
+/* 首屏前确定深浅主题，避免闪主题；默认明亮，手动切换后持久化，
+   并在登录成功时同步到主控制台（ctfa.theme），保证前后主题一致 */
+(function () {
+  var theme = 'light';
+  try {
+    var stored = window.localStorage.getItem('excalibur.login.theme');
+    if (stored === 'light' || stored === 'dark') theme = stored;
+  } catch (err) { /* ignore */ }
+  document.documentElement.setAttribute('data-theme', theme);
+})();
+</script>
+<link rel="stylesheet" href="/css/login.css">
+<script type="importmap">
+{ "imports": { "three": "/vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+
+<div class="signin" id="signin" data-mode="login" data-stage="loading" data-ready="false">
+
+  <!-- ======================== 左侧：多场景线框汇聚动画 ======================== -->
+  <aside class="signin-stage" aria-hidden="true">
+    <div class="signin-stage-fallback">
+      <span class="fallback-glow"></span>
+      <span class="fallback-horizon"></span>
+      <img class="fallback-sword" src="/logo.png" alt="">
+    </div>
+    <canvas class="scene-canvas" id="scene-canvas"></canvas>
+
+    <div class="signin-brand">
+      <img class="signin-logo" src="/logo.png" alt="">
+      <span class="signin-wordmark">湖中剑</span>
+      <span class="signin-wordmark-en">EXCALIBUR</span>
+    </div>
+  </aside>
+
+  <!-- ============================ 右侧：登录面板 ============================ -->
+  <div class="signin-panel">
+
+    <header class="signin-bar">
+      <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换到深色模式" title="切换到深色模式">
+        <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+        </svg>
+        <svg class="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+        </svg>
+      </button>
+    </header>
+
+    <main class="signin-main">
+      <form class="signin-form" id="login-form" novalidate autocomplete="on">
+
+        <div class="signin-head">
+          <span class="signin-tag" id="form-tag"><b>01</b>ACCESS</span>
+          <h1 class="signin-title" id="form-title">登录控制台</h1>
+        </div>
+
+        <div class="signin-field" id="field-username">
+          <div class="signin-field-head">
+            <label class="signin-label" for="username">用户名<i>USERNAME</i></label>
+          </div>
+          <input id="username" name="username" type="text" inputmode="text"
+                 autocomplete="username" autocapitalize="off" spellcheck="false"
+                 placeholder="请输入用户名" required>
+          <span class="signin-line" aria-hidden="true"></span>
+        </div>
+
+        <div class="signin-field">
+          <div class="signin-field-head">
+            <label class="signin-label" for="password">密码<i>PASSWORD</i></label>
+            <span class="signin-field-tools">
+              <span class="signin-caps" id="caps-hint" hidden>大写锁定</span>
+              <button type="button" class="signin-reveal" id="toggle-password"
+                      aria-label="显示密码" aria-pressed="false">显示</button>
+            </span>
+          </div>
+          <input id="password" name="password" type="password" autocomplete="current-password"
+                 placeholder="请输入密码" required>
+          <span class="signin-line" aria-hidden="true"></span>
+        </div>
+
+        <div class="signin-field" id="field-confirm" hidden>
+          <div class="signin-field-head">
+            <label class="signin-label" for="password2">确认密码<i>CONFIRM</i></label>
+          </div>
+          <input id="password2" name="password2" type="password" autocomplete="new-password"
+                 placeholder="再次输入密码">
+          <span class="signin-line" aria-hidden="true"></span>
+          <p class="signin-hint" id="password-hint" hidden>至少 8 位 · 仅以 PBKDF2 哈希写入本机 config.yaml</p>
+        </div>
+
+        <p class="signin-error" id="form-error" role="alert" aria-live="assertive" hidden></p>
+
+        <button type="submit" class="signin-submit" id="submit-btn" aria-busy="false">
+          <span class="signin-submit-mark" aria-hidden="true"></span>
+          <span class="signin-submit-label" id="submit-label">进入工作台</span>
+          <span class="signin-spinner" aria-hidden="true"></span>
+          <svg class="signin-arrow" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 12h15"/><path d="M13 6l6 6-6 6"/>
+          </svg>
+        </button>
+
+        <p class="signin-meta">
+          <span>ENTER ↵ 提交</span>
+          <span class="signin-meta-sep" aria-hidden="true"></span>
+          <span id="session-note">会话 12h · HttpOnly Cookie</span>
+        </p>
+      </form>
+    </main>
+
+    <footer class="signin-foot">
+      <div class="signin-foot-row">
+        <span class="signin-copy">© 2026 湖中剑 Excalibur · 仅限已授权环境</span>
+      </div>
+    </footer>
+  </div>
+</div>
+
+<noscript>
+  <div class="signin-noscript">本页面需要启用 JavaScript 才能登录。</div>
+</noscript>
+
+<script type="module" src="/js/login.js"></script>
+</body>
+</html>

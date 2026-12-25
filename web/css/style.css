@@ -7,17 +7,17 @@
  *   · 卡片化容器（细描边 + 内边距），清晰的字号层级，克制的留白
  *
  * 布局：#app 为三栏 CSS Grid —— 顶栏 / 左栏 / 主区 / 右栏 / 输入区。
- * 配色：三套主题（:root 与 [data-theme=retro] 绿色复古、[data-theme=light] 明亮、
- *       [data-theme=dark] 暗色），全部颜色取自设计变量；代码与工具输出用等宽字体。
+ * 配色：两套主题（:root 与 [data-theme=light] 明亮、[data-theme=dark] 暗色），
+ *       全部颜色取自设计变量；代码与工具输出用等宽字体。
  * 图标：全部使用 Unicode 字符或内联 SVG，不引入任何外部字体/图标库。
  * ========================================================================== */
 
 /* ------------------------------- 设计变量 -------------------------------
- * 三套主题：light（明亮，默认）/ dark（暗色）/ retro（绿色复古终端风）。
+ * 两套主题：light（明亮，默认）/ dark（暗色）；与登录页主题保持一致。
  * 所有组件只允许使用本区块的变量取色，禁止硬编码色值（见 tests/test_steering_frontend.py）。
  * ------------------------------------------------------------------------ */
 
-/* 共享令牌：字体、圆角、动效（三套主题通用） */
+/* 共享令牌：字体、圆角、动效（两套主题通用） */
 :root {
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
@@ -38,81 +38,8 @@
   --aside-w: 340px;
 }
 
-/* retro（绿色复古终端风，同时作为无 JS 时的兜底） */
-:root,
-[data-theme="retro"] {
-  --bg-0: #070c0a;
-  --bg-1: #0c1310;
-  --bg-2: #101a15;
-  --bg-3: #16231c;
-  --bg-4: #1d2d24;
-  --elevated: #1e3026;
-  --border: #1d3028;
-  --border-2: #294537;
-  --text: #d8e8df;
-  --text-dim: #9cb4a7;
-  --muted: #6d897b;
-  --text-strong: #eafff5;
-  --accent: #34d399;
-  --accent-dim: #10b981;
-  --accent-2: #2dd4bf;
-  --on-accent: #04150e;
-  --ok: #34d399;
-  --warn: #f5b544;
-  --danger: #f87171;
-  --purple: #a78bfa;
-  --code-text: #bfe3d2;
-  --code-text-2: #cbead9;
-
-  --accent-soft: rgba(52, 211, 153, .13);
-  --accent-soft-2: rgba(52, 211, 153, .07);
-  --accent-soft-3: rgba(52, 211, 153, .09);
-  --accent-line: rgba(52, 211, 153, .022);
-  --accent-glow: rgba(52, 211, 153, .09);
-  --accent-ring: rgba(52, 211, 153, .22);
-  --accent-ring-2: rgba(52, 211, 153, .34);
-  --accent-mid: rgba(52, 211, 153, .5);
-  --accent-strong: rgba(52, 211, 153, .55);
-  --inset: rgba(0, 0, 0, .22);
-  --overlay: rgba(3, 7, 5, .76);
-  --hairline: rgba(255, 255, 255, .016);
-  --ok-line: rgba(52, 211, 153, .35);
-  --danger-soft: rgba(248, 113, 113, .08);
-  --danger-soft-2: rgba(248, 113, 113, .13);
-  --danger-soft-3: rgba(248, 113, 113, .22);
-  --danger-line: rgba(248, 113, 113, .35);
-  --danger-line-2: rgba(248, 113, 113, .42);
-  --danger-line-3: rgba(248, 113, 113, .5);
-  --danger-text: #ffd7db;
-  --warn-soft: rgba(245, 181, 68, .05);
-  --warn-soft-2: rgba(245, 181, 68, .07);
-  --warn-soft-3: rgba(245, 181, 68, .13);
-  --warn-soft-4: rgba(245, 181, 68, .22);
-  --warn-line: rgba(245, 181, 68, .2);
-  --warn-line-2: rgba(245, 181, 68, .35);
-  --warn-line-3: rgba(245, 181, 68, .42);
-  --warn-line-4: rgba(245, 181, 68, .5);
-  --cyan-soft: rgba(45, 212, 191, .06);
-  --cyan-line: rgba(45, 212, 191, .3);
-  --cyan-line-2: rgba(45, 212, 191, .36);
-  --cyan-line-3: rgba(45, 212, 191, .42);
-  --purple-soft: rgba(167, 139, 250, .05);
-  --purple-soft-2: rgba(167, 139, 250, .08);
-  --purple-line: rgba(167, 139, 250, .3);
-  --purple-line-2: rgba(167, 139, 250, .42);
-  --purple-dim: #4a3f6b;
-  --scroll-thumb: #23392f;
-  --scroll-thumb-hover: #31513f;
-  --page-pattern:
-    linear-gradient(rgba(52, 211, 153, .02) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(52, 211, 153, .02) 1px, transparent 1px);
-  --shadow: 0 1px 2px rgba(0, 0, 0, .35);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, .4);
-  --glow: 0 0 0 3px var(--accent-soft);
-}
-
 /* 明亮主题（默认，跟随系统 prefers-color-scheme） */
+:root,
 [data-theme="light"] {
   color-scheme: light;
   --bg-0: #f5f6f8;
@@ -120,6 +47,9 @@
   --bg-2: #ffffff;
   --bg-3: #f2f4f7;
   --bg-4: #e8ebef;
+  /* 半透明磨砂令牌：浅色主题下让墨线城市隐约透出 */
+  --bg-glass: rgba(245, 246, 248, .50);
+  --bg-glass-2: rgba(255, 255, 255, .62);
   --elevated: #ffffff;
   --border: #e6e8ec;
   --border-2: #d5d9e0;
@@ -192,6 +122,9 @@
   --bg-2: #16181e;
   --bg-3: #1d2027;
   --bg-4: #252932;
+  /* 半透明磨砂令牌：暗色主题下让冷白城市透出 */
+  --bg-glass: rgba(11, 13, 18, .42);
+  --bg-glass-2: rgba(22, 24, 30, .56);
   --elevated: #262b35;
   --border: #262a33;
   --border-2: #343945;
@@ -278,6 +211,18 @@ body {
   text-rendering: optimizeLegibility;
 }
 
+/* 全屏动态背景（与登录页一脉相承的线条城市 + 粒子群，主题感知）。
+   位于内容之下、body 底色之上；WebGL 不可用时自动隐藏，退回纯色底。 */
+#console-scene-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+  display: block;
+}
+
 button, input, select, textarea { font-family: inherit; font-size: inherit; color: inherit; }
 button { cursor: pointer; }
 a { color: var(--accent); text-decoration: none; }
@@ -296,6 +241,8 @@ a:hover { text-decoration: underline; }
 
 /* ------------------------------- 应用网格 ------------------------------- */
 #app {
+  position: relative;
+  z-index: 1;
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--aside-w);
   grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto;
@@ -314,7 +261,9 @@ a:hover { text-decoration: underline; }
   align-items: center;
   gap: 14px;
   padding: 0 16px;
-  background: var(--bg-1);
+  background: var(--bg-glass);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
   border-bottom: 1px solid var(--border);
   z-index: 20;
 }
@@ -415,7 +364,13 @@ img.brand-logo {
   flex-direction: column;
   min-height: 0;
 }
-.sidebar-left { grid-area: left; border-right: 1px solid var(--border); }
+.sidebar-left {
+  grid-area: left;
+  border-right: 1px solid var(--border);
+  background: var(--bg-glass);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
 
 /* 抽屉头部与抽屉内导航（仅平板/移动端可见，见媒体查询） */
 .drawer-head {
@@ -469,7 +424,13 @@ img.brand-logo {
   background: var(--overlay);
   animation: fadein .16s ease;
 }
-.sidebar-right { grid-area: right; border-left: 1px solid var(--border); }
+.sidebar-right {
+  grid-area: right;
+  border-left: 1px solid var(--border);
+  background: var(--bg-glass);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
 
 .side-block {
   padding: 12px 14px;
@@ -501,7 +462,7 @@ img.brand-logo {
 }
 
 /* 合规声明 */
-.compliance { background: var(--bg-2); }
+.compliance { background: var(--bg-glass-2); }
 .compliance-logo { display: flex; align-items: center; gap: 9px; }
 .compliance-title { font-weight: 650; color: var(--accent); letter-spacing: .02em; }
 .compliance-sub { font-size: 11px; color: var(--accent); letter-spacing: .08em; }
@@ -634,7 +595,7 @@ select:focus, .search:focus, .modal-input:focus, textarea:focus {
 
 .flag-value { color: var(--accent); word-break: break-all; }
 .challenge-card {
-  background: var(--bg-2);
+  background: var(--bg-glass-2);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 11px;
@@ -1125,7 +1086,8 @@ select:focus, .search:focus, .modal-input:focus, textarea:focus {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-0);
+  /* 透明以透出底层动态城市背景；内部消息卡片自带实色背景，可读性不受影响 */
+  background: transparent;
 }
 .view { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .view-title {

@@ -8,6 +8,19 @@ server:
   host: "127.0.0.1"
   port: 8080
 
+# Web 控制台登录鉴权（默认启用）。未登录访问页面会跳转到 /login，访问 API 返回 401。
+# - password 留空：首次打开 /login 会引导「初始化管理员」，设置后自动把 PBKDF2 哈希写回本段；
+# - password 也可以直接写明文（便于手工配置），运行时两种写法都识别；
+# - 忘记密码：把 password 改回 "" 重启服务，再打开 /login 重新初始化；
+# - enabled: false：关闭鉴权，恢复本机免登录模式。
+auth:
+  enabled: true
+  username: "admin"
+  password: ""
+  session_ttl_hours: 12       # 会话有效期（小时）；服务重启后内存会话全部失效
+  max_failed_attempts: 5      # 连续失败次数上限（按 来源地址 + 用户名 计数）
+  lockout_minutes: 15         # 达到上限后锁定多久
+
 ai:
   default_channel: main
   # 默认只提供一个示例模型；需要 failover 时再追加通道并在此写入顺序。

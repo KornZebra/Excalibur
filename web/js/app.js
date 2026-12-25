@@ -1640,12 +1640,53 @@
     initDrawer();
   }
 
+  /* ------------------------------ 登录鉴权 ------------------------------ */
+
+  /** 顶栏显示当前登录用户与退出按钮（auth.enabled=false 时两者都隐藏）。 */
+  function renderAuth(info) {
+    if (!refs.authChip || !refs.btnLogout) return;
+    if (!info || info.enabled === false) {
+      refs.authChip.hidden = true;
+      refs.btnLogout.hidden = true;
+      return;
+    }
+    var name = info.username || 'admin';
+    refs.authChip.textContent = '👤 ' + name;
+    refs.authChip.title = '当前登录用户：' + name;
+    refs.authChip.hidden = false;
+    refs.btnLogout.hidden = false;
+  }
+
+  function loadAuth() {
+    if (!CTFA.api || typeof CTFA.api.authStatus !== 'function') return;
+    CTFA.api.authStatus().then(function (info) {
+      renderAuth(info);
+    }).catch(function () {
+      // 401 已由 api.js 统一跳转登录页；其它错误保持静默（顶栏不显示用户信息）
+    });
+  }
+
+  function logout() {
+    if (!CTFA.api || typeof CTFA.api.authLogout !== 'function') return;
+    if (refs.btnLogout) refs.btnLogout.disabled = true;
+    CTFA.api.authLogout().then(function () {
+      global.location.replace('/login');
+    }).catch(function (err) {
+      if (refs.btnLogout) refs.btnLogout.disabled = false;
+      if (CTFA.timeline && CTFA.timeline.notice) {
+        CTFA.timeline.notice('退出登录失败：' + (err && err.message ? err.message : err), 'error');
+      }
+    });
+  }
+
   /* -------------------------------- 启动 -------------------------------- */
 
   function boot() {
     refs = {
       healthChip: $('health-chip'),
       modeChip: $('mode-chip'),
+      authChip: $('auth-chip'),
+      btnLogout: $('btn-logout'),
       btnRefresh: $('btn-refresh'),
       btnMinimal: $('btn-minimal'),
       viewTabs: $('view-tabs'),
@@ -1751,7 +1792,7 @@
     }
 
     if (CTFA.theme && typeof CTFA.theme.init === 'function') {
-      CTFA.theme.init();   // U1：主题（light/dark/retro），切换即时生效并持久化
+      CTFA.theme.init();   // U1：主题（light/dark），切换即时生效并持久化
     }
 
 
@@ -1769,11 +1810,13 @@
     if (CTFA.models && typeof CTFA.models.init === 'function') CTFA.models.init();
 
     bind();
+    if (refs.btnLogout) refs.btnLogout.addEventListener('click', logout);
     renderMode();
     renderRunStatus();
     renderUsageBadge();
     route();
 
+    loadAuth();
     loadHealth();
     loadTools();
     loadAgents();

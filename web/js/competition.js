@@ -193,6 +193,7 @@
       throw err;
     }
     if (timer) global.clearTimeout(timer);
+    if (res.status === 401 && CTFA.api && CTFA.api.redirectToLogin) CTFA.api.redirectToLogin();
     var text = await res.text();
     var data = null;
     try { data = text ? JSON.parse(text) : null; } catch (e) { data = { detail: text }; }

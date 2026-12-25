@@ -80,6 +80,10 @@ async def update_config(
 
     runtime.apply_config(updated)
     set_config(updated)
+    # 鉴权模块与运行期配置保持同步（auth 段不在热更新白名单内，这里只做兜底同步）
+    auth = getattr(request.app.state, "auth", None)
+    if auth is not None:
+        auth.update_config(updated.auth)
 
     persisted_path: str | None = None
     changed_sections: list[str] = []

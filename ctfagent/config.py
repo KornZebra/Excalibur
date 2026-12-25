@@ -181,6 +181,27 @@ class ServerConfig(BaseModel):
     port: int = 8080
 
 
+class AuthConfig(BaseModel):
+    """Web 控制台登录鉴权（默认启用；本机单用户工具，账号密码保存在本机 config.yaml）。
+
+    - ``enabled=False``：完全关闭鉴权，恢复免登录的本地模式；
+    - ``password`` 留空且 ``enabled=True``：进入「初始化管理员」模式，首次打开 /login
+      时引导设置管理员密码（写回本配置文件的 auth 段，PBKDF2 哈希，不落明文）；
+    - ``password`` 也可直接手写明文（便于手工配置），运行时自动识别两种写法。
+    """
+
+    enabled: bool = True
+    username: str = "admin"
+    #: 明文密码或 ``pbkdf2_sha256$<迭代次数>$<盐 hex>$<哈希 hex>``；留空 = 尚未初始化
+    password: str = ""
+    #: 会话有效期（小时），服务重启后内存会话全部失效
+    session_ttl_hours: float = 12.0
+    #: 同一来源 + 用户名在锁定窗口内允许的连续失败次数
+    max_failed_attempts: int = 5
+    #: 连续失败达到上限后的锁定时长（分钟）
+    lockout_minutes: float = 15.0
+
+
 class ChannelConfig(BaseModel):
     """单条 LLM 通道配置。"""
 
@@ -657,6 +678,8 @@ class AppConfig(BaseModel):
     """应用总配置。"""
 
     server: ServerConfig = Field(default_factory=ServerConfig)
+    #: Web 控制台登录鉴权（默认启用；password 留空时首次访问 /login 引导初始化）
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     ai: AIConfig = Field(default_factory=AIConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     hitl: HITLConfig = Field(default_factory=HITLConfig)
@@ -767,8 +790,11 @@ class AppConfig(BaseModel):
         **api_key 明文返回**（不做 ``****`` 脱敏）：本机单用户工具，前端配置编辑器需要看到真实值，
         否则"读到的脱敏串被原样保存回去"曾导致密钥被写成 ``********eded``、请求全部 401。
         注意：明文意味着任何能访问该接口的人都能看到密钥，请勿把服务暴露到不受信任的网络。
+
+        ``auth`` 段不对外返回：登录密码（或其哈希）只留在服务端，配置页也改不到它；
+        要修改账号密码请直接编辑本机 config.yaml 的 ``auth`` 段（或清空 password 重新初始化）。
         """
-        return self.model_dump(mode="json", exclude={"project_root", "config_path"})
+        return self.model_dump(mode="json", exclude={"project_root", "config_path", "auth"})
 
     # -- 热更新 -----------------------------------------------------------
     #: 允许通过 Web API 热更新的顶层配置段（敏感/危险字段除外）
@@ -1114,6 +1140,7 @@ __all__ = [
     "AgentConfig",
     "AppConfig",
     "AuditAgentConfig",
+    "AuthConfig",
     "BlackboardConfig",
     "ChannelConfig",
     "ConfigError",

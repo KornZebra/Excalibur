@@ -15,9 +15,15 @@ data/
 workspace/
 .dev/
 
-# ---- 本地配置（含 API Key）----
+# ---- 本地配置（含密码哈希 / API Key）----
 config.yaml
+config.yaml.bak
+*.bak
 .env
+.workbuddy-ai/
+
+# ---- 日志 ----
+*.log
 
 # ---- 编辑器 / 系统 ----
 .idea/

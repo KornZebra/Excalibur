@@ -93,7 +93,22 @@ def main(argv: list[str] | None = None) -> int:
             "base_url 与 model 必须属于同一家服务商。",
             flush=True,
         )
-    print(f"\n→ 打开 http://{host}:{port}/ 使用 Web 界面（API 文档：/docs）\n", flush=True)
+    if config.auth.enabled:
+        if not (config.auth.password or "").strip():
+            print(
+                "登录鉴权：已启用，但尚未设置管理员密码 —— 首次打开 /login 将引导初始化管理员账号"
+                f"（写入 {config.config_path or (config.project_root / 'config.yaml')} 的 auth 段）。",
+                flush=True,
+            )
+        else:
+            print(
+                f"登录鉴权：已启用，用户名 {config.auth.username}，"
+                f"会话有效期 {config.auth.session_ttl_hours:g} 小时（服务重启后需重新登录）。",
+                flush=True,
+            )
+    else:
+        print("登录鉴权：已关闭（auth.enabled=false，本机免登录模式）。", flush=True)
+    print(f"\n→ 打开 http://{host}:{port}/ 使用 Web 界面（登录页：/login，API 文档：/docs）\n", flush=True)
 
     try:
         import uvicorn

@@ -11,16 +11,38 @@
 
 ```
 web/
-├── index.html          页面骨架：三栏布局 + 五个主视图 + 脚本加载顺序
+├── index.html          页面骨架：三栏布局 + 五个主视图 + 脚本加载顺序 + 全屏动态背景画布
+├── login.html          登录页：左侧 3D 静态线条壮观背景 + 粒子群蔓延汇聚动画 + 右侧原创登录表单（独立于主控制台样式）
 ├── README.md           本文件
+├── vendor/
+│   └── three.module.min.js  three.js r160（MIT，本地化，仅登录页场景使用）
 ├── css/
-│   └── style.css       深色安全工具主题（三栏 CSS Grid、等宽代码样式、审批弹窗）
+│   ├── style.css       深色安全工具主题（三栏 CSS Grid、等宽代码样式、审批弹窗、半透明磨砂侧栏/顶栏 + 动态背景层样式）
+│   └── login.css       登录页样式（深/浅两套主题变量、下划线表单、切角按钮、响应式）
 └── js/
     ├── markdown.js     极简 Markdown 渲染器（自行 HTML 转义，防 XSS）
-    ├── api.js          REST + SSE 客户端封装（fetch + ReadableStream 手写 SSE）
+    ├── api.js          REST + SSE 客户端封装（fetch + ReadableStream 手写 SSE；401 统一跳登录页）
     ├── timeline.js     时间线渲染（消息流、工具卡片、子代理分组、todo、审批弹窗）
+    ├── login.js        登录页交互（ES Module：状态探测、初始化管理员/登录、主题切换）
+    ├── login-logo-data.js  由 logo.png 解析的 32×32 粒子目标点阵（472 像素 + 逐像素精确 RGB `LOGO_RGB_HEX`，3D 柔光粒子成剑配色）
+    ├── login-word-data.js  "EXCALIBUR" 5×7 点阵字模（成剑前先拼出单词的粒子目标）
+    ├── login-scene.js  登录页 3D 场景（ES Module + three.js：静态 LineSegments 铺满群山/城市背景 + 944 纯点粒子群蔓延汇聚、28 秒闭环、纯暗无泛光、成剑保留柔和城市背景）
+    ├── console-scene.js 主控制台动态背景（ES Module + three.js：主题感知线条城市 + 约 300 纯点粒子蔓延汇聚、light/dark 两套配色、透出主区）
     └── app.js          入口：初始化、哈希路由/标签页、单一状态源、SSE 事件接线
 ```
+
+### 登录页与鉴权流程
+
+- 后端 `auth.enabled=true`（默认）时：未登录访问页面 → 302 到 `/login?next=...`；
+  未登录访问 `/api/*` → 401 JSON。登录页自身与 `/css/`、`/js/`、`/vendor/` 静态资源放行。
+- `login.html` 只额外加载 `js/login.js`（ES Module），并通过 importmap 把 `three` 映射到
+  `vendor/three.module.min.js`；`login-scene.js` 用动态 `import()` 加载，失败或 WebGL 不可用时
+  自动降级为 CSS 静态舞台，表单逻辑不受影响。
+- 鉴权接口：`GET /api/auth/status`、`POST /api/auth/setup`（首次初始化管理员）、
+  `POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`。
+- 主控制台 `api.js` 在任意请求收到 401 时调用 `redirectToLogin()`（保留当前哈希路由作为 `next`）；
+  顶栏右侧显示当前用户与「退出登录」按钮（`auth.enabled=false` 时两者隐藏）。
+
 
 ### 脚本加载顺序（不可调整）
 

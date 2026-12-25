@@ -1,0 +1,693 @@
+/* ============================================================================
+ * login.css — 登录页样式（自包含、不依赖 style.css）
+ * ----------------------------------------------------------------------------
+ * 设计语言（「剑匣」主题，原创版式）：
+ *   · 深色：墨蓝底（#050609 → #131926）+ 冷白细线 + 单一朱红（#ff3b3f）；
+ *     浅色：宣纸底（#e2e7ee → #fdfdfe）+ 墨色 + 朱砂（#d42a2f）；
+ *   · 面板 = 竖排题签（左缘）+ 品牌栏 + 表单 + 五幕场景进程与时间码；
+ *   · 表单 = 下划线式输入（聚焦时朱红下划线自左向右划出）+ 切角「剑锋」按钮；
+ *   · 左侧为 3D 粒子场景「铸剑五幕」；窄屏（<1024px）场景转为全屏背景，面板浮于其上。
+ * ========================================================================== */
+
+/* ------------------------------- 基础令牌 ------------------------------- */
+:root {
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+          "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --motion-fast: .16s;
+  --motion-base: .28s;
+  --panel-w: clamp(424px, 31vw, 486px);
+  --gutter: 24px;
+}
+
+@media (min-width: 1024px) {
+  :root { --gutter: clamp(26px, 2.4vw, 40px); }
+}
+
+/* ------------------------------- 主题变量 ------------------------------- */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #050609;
+  --ground-core: #131926;
+  --panel: #07090d;
+  --panel-hi: #0c1018;
+  --ink: #e7eaef;
+  --muted: #a2aab6;
+  --faint: #6d7a8f;
+  --line: rgb(196 208 228 / .1);
+  --line-strong: rgb(196 208 228 / .22);
+  --field: rgb(214 224 242 / .04);
+  --control: #5f6876;
+  --button: #e7eaef;
+  --button-ink: #0b0c0f;
+  --button-hover: #ffffff;
+  --red: #ff3b3f;
+  --red-soft: rgb(255 59 63 / .14);
+  --vignette: rgb(0 0 0 / .42);
+  --scrim: rgb(7 9 13 / .88);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --ground: #e2e7ee;
+  --ground-core: #fdfdfe;
+  --panel: #ffffff;
+  --panel-hi: #f6f8fb;
+  --ink: #15233a;
+  --muted: #53627a;
+  --faint: #7b8697;
+  --line: rgb(21 35 58 / .11);
+  --line-strong: rgb(21 35 58 / .22);
+  --field: rgb(255 255 255 / .88);
+  --control: #858fa0;
+  --button: #15233a;
+  --button-ink: #ffffff;
+  --button-hover: #24375a;
+  --red: #d42a2f;
+  --red-soft: rgb(212 42 47 / .09);
+  --vignette: rgb(21 35 58 / .1);
+  --scrim: rgb(255 255 255 / .88);
+}
+
+/* --------------------------------- 复位 -------------------------------- */
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+html,
+body { height: 100%; }
+
+body {
+  margin: 0;
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--ground);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::selection { background: var(--red-soft); color: var(--ink); }
+
+button,
+input { font: inherit; color: inherit; }
+
+/* ================================ 总体布局 ================================ */
+.signin {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--panel-w);
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--ground);
+  color: var(--ink);
+}
+
+/* ============================ 左侧：粒子场景舞台 ========================== */
+.signin-stage {
+  position: relative;
+  overflow: hidden;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: radial-gradient(circle at 50% 46%, var(--ground-core) 0%, var(--ground) 64%);
+}
+
+.scene-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.signin:not([data-stage="live"]) .scene-canvas { display: none; }
+
+/* WebGL 不可用 / 上下文丢失时的静态海报（纯 CSS：远山 + 像素剑） */
+.signin-stage-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: none;
+}
+
+.signin[data-stage="fallback"] .signin-stage-fallback { display: block; }
+
+.signin-stage-fallback::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 34%;
+  background:
+    linear-gradient(168deg, transparent 46%, var(--line-strong) 46.4%, transparent 47%),
+    linear-gradient(194deg, transparent 52%, var(--line) 52.4%, transparent 53%);
+  opacity: .8;
+}
+
+.fallback-glow {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: 420px;
+  height: 420px;
+  margin: -210px 0 0 -210px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--red-soft) 0%, transparent 62%);
+  opacity: .9;
+}
+
+.fallback-horizon {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 68%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--line-strong) 26%, var(--line-strong) 74%, transparent);
+}
+
+.fallback-sword {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: 220px;
+  height: 220px;
+  margin: -110px 0 0 -110px;
+  image-rendering: pixelated;
+  opacity: .92;
+  filter: drop-shadow(0 0 22px var(--red-soft));
+}
+
+/* 品牌标识（舞台左上角） */
+.signin-brand {
+  position: absolute;
+  top: 26px;
+  left: var(--gutter);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.signin-logo {
+  display: block;
+  height: 26px;
+  width: auto;
+  image-rendering: pixelated;
+  border-radius: 4px;
+}
+
+.signin-wordmark {
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: .14em;
+  color: var(--ink);
+}
+
+.signin-wordmark-en {
+  padding-left: 10px;
+  border-left: 1px solid var(--line-strong);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: .28em;
+  color: var(--muted);
+}
+
+/* ============================= 右侧：登录面板 ============================= */
+.signin-panel {
+  position: relative;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background:
+    linear-gradient(180deg, var(--panel-hi) 0%, var(--panel) 34%, var(--panel) 100%);
+  border-left: 1px solid var(--line);
+}
+
+/* 顶栏：仅主题按钮 */
+.signin-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+  padding: 22px var(--gutter) 6px;
+}
+
+.theme-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--field);
+  color: var(--muted);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.theme-btn:hover {
+  color: var(--ink);
+  border-color: var(--control);
+  background: var(--panel-hi);
+}
+
+.theme-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.theme-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.theme-btn .ic-sun { display: none; }
+
+:root[data-theme="light"] .theme-btn .ic-moon { display: none; }
+:root[data-theme="light"] .theme-btn .ic-sun { display: block; }
+
+/* ------------------------------- 表单主体 ------------------------------- */
+.signin-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 10px var(--gutter) 18px;
+}
+
+.signin-form {
+  width: 100%;
+  max-width: 366px;
+  margin-inline: auto;
+  /* 等 /api/auth/status 返回、模式确定后再揭示，避免标题闪动 */
+  opacity: 0;
+  transform: translateY(12px);
+  transition: opacity .6s var(--ease-out), transform .6s var(--ease-out);
+}
+
+.signin[data-ready="true"] .signin-form {
+  opacity: 1;
+  transform: none;
+}
+
+.signin-head { margin-bottom: 30px; }
+
+.signin-tag {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .22em;
+  color: var(--faint);
+}
+
+.signin-tag b {
+  font-weight: 600;
+  color: var(--red);
+}
+
+.signin-title {
+  margin: 14px 0 0;
+  font-size: 27px;
+  font-weight: 600;
+  line-height: 1.32;
+  letter-spacing: .02em;
+  color: var(--ink);
+}
+
+/* 下划线式输入项 */
+.signin-field {
+  position: relative;
+  margin-top: 24px;
+}
+
+.signin-field[hidden] { display: none; }
+
+.signin-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.signin-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: .05em;
+  color: var(--muted);
+  transition: color var(--motion-fast) var(--ease-out);
+}
+
+.signin-label i {
+  margin-left: 7px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-style: normal;
+  font-weight: 400;
+  letter-spacing: .18em;
+  color: var(--faint);
+}
+
+.signin-field:focus-within .signin-label { color: var(--ink); }
+
+.signin-field-tools {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.signin-caps {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: .12em;
+  color: var(--red);
+}
+
+.signin-caps[hidden] { display: none; }
+
+.signin-reveal {
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .14em;
+  color: var(--faint);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out);
+}
+
+.signin-reveal:hover { color: var(--ink); }
+
+.signin-reveal:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.signin-reveal[aria-pressed="true"] { color: var(--red); }
+
+.signin-field input {
+  display: block;
+  width: 100%;
+  height: 42px;
+  margin: 0;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1.2;
+  letter-spacing: .02em;
+  outline: none;
+  transition: border-color var(--motion-fast) var(--ease-out);
+}
+
+.signin-field input::placeholder {
+  color: var(--faint);
+  opacity: .75;
+  font-size: 14px;
+}
+
+.signin-field input:hover { border-bottom-color: var(--control); }
+
+.signin-field input:-webkit-autofill,
+.signin-field input:-webkit-autofill:hover,
+.signin-field input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--ink);
+  caret-color: var(--ink);
+  -webkit-box-shadow: 0 0 0 1000px var(--panel) inset;
+  box-shadow: 0 0 0 1000px var(--panel) inset;
+}
+
+/* 聚焦时朱红下划线自左向右划出 */
+.signin-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  background: var(--red);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform .5s var(--ease-out), background-color var(--motion-fast) var(--ease-out);
+  pointer-events: none;
+}
+
+.signin-field:focus-within .signin-line { transform: scaleX(1); }
+
+.signin-field.is-invalid .signin-line { transform: scaleX(1); }
+
+.signin-hint {
+  margin: 10px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  letter-spacing: .01em;
+  color: var(--faint);
+}
+
+.signin-hint[hidden] { display: none; }
+
+/* 错误提示：左侧朱红竖线 + 淡出底纹（不用气泡框） */
+.signin-error {
+  margin: 18px 0 0;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--red);
+  background: linear-gradient(90deg, var(--red-soft), transparent 72%);
+  color: var(--red);
+  font-size: 13px;
+  line-height: 1.55;
+  letter-spacing: .01em;
+}
+
+.signin-error[hidden] { display: none; }
+
+.signin-error.is-shaking { animation: signin-alert .26s var(--ease-out); }
+
+@keyframes signin-alert {
+  from { opacity: 0; transform: translateX(-6px); }
+}
+
+/* 切角「剑锋」按钮：底色由 ::before 承担（clip-path 切去右上与左下两角） */
+.signin-submit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  height: 50px;
+  margin-top: 30px;
+  padding: 0 18px;
+  border: 0;
+  background: transparent;
+  color: var(--button-ink);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: .12em;
+  cursor: pointer;
+  transition: opacity var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
+}
+
+.signin-submit::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--button);
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.signin-submit:hover:not(:disabled)::before { background: var(--button-hover); }
+.signin-submit:active:not(:disabled) { transform: translateY(1px); }
+
+.signin-submit:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 4px;
+}
+
+.signin-submit:disabled {
+  cursor: progress;
+  opacity: .9;
+}
+
+/* 朱红方标：按钮内的「剑印」 */
+.signin-submit-mark {
+  width: 6px;
+  height: 6px;
+  background: var(--red);
+  transform: rotate(45deg);
+  transition: transform .5s var(--ease-out);
+}
+
+.signin-submit:hover:not(:disabled) .signin-submit-mark { transform: rotate(225deg); }
+
+.signin-arrow { transition: transform var(--motion-base) var(--ease-out); }
+.signin-submit:hover:not(:disabled) .signin-arrow { transform: translateX(3px); }
+
+.signin-spinner {
+  display: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: signin-spin .8s linear infinite;
+}
+
+.signin-submit[aria-busy="true"] .signin-spinner { display: inline-block; }
+.signin-submit[aria-busy="true"] .signin-arrow { display: none; }
+.signin-submit[aria-busy="true"] .signin-submit-mark { animation: signin-pulse 1.1s var(--ease-out) infinite; }
+
+/* 提交中：按钮底边朱红扫描线 */
+.signin-submit[aria-busy="true"]::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 38%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--red), transparent);
+  animation: signin-run 1.1s var(--ease-out) infinite;
+}
+
+@keyframes signin-spin { to { transform: rotate(360deg); } }
+
+@keyframes signin-pulse {
+  0%, 100% { transform: rotate(45deg) scale(1); opacity: 1; }
+  50% { transform: rotate(45deg) scale(1.7); opacity: .55; }
+}
+
+@keyframes signin-run {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(280%); }
+}
+
+/* 表单底部提示行 */
+.signin-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 18px 0 0;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .1em;
+  color: var(--faint);
+}
+
+.signin-meta-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--line-strong);
+}
+
+/* 面板页脚 */
+.signin-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px var(--gutter) 20px;
+  border-top: 1px solid var(--line);
+}
+
+.signin-foot-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+/* noscript 提示 */
+.signin-noscript {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  display: grid;
+  place-items: center;
+  background: var(--ground);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+/* =============================== 响应式 ================================ */
+@media (max-width: 1023px) {
+  /* 移动端：动画舞台上置独立成区，避免高还原度方形像素剑与登录表单重叠 */
+  .signin { display: flex; flex-direction: column; }
+
+  .signin-stage {
+    position: relative;
+    inset: auto;
+    flex: 0 0 42vh;
+    height: 42vh;
+    min-height: 0;
+  }
+
+  .signin-brand { display: none; }
+
+  .signin-panel {
+    flex: 1;
+    min-height: 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    background: var(--panel);
+  }
+
+  .signin-main {
+    justify-content: flex-start;
+    padding-top: 22px;
+  }
+}
+
+@media (max-width: 480px) {
+  :root { --gutter: 20px; }
+  .signin-title { font-size: 23px; }
+}
+
+/* 矮屏（横屏手机）：让面板可滚动而不是裁掉按钮 */
+@media (max-height: 580px) and (max-width: 1023px) {
+  .signin-main { justify-content: flex-start; }
+}
+
+/* ============================ 减弱动效偏好 ============================= */
+@media (prefers-reduced-motion: reduce) {
+  .signin-form,
+  .signin-submit,
+  .signin-submit::before,
+  .signin-submit-mark,
+  .signin-arrow,
+  .signin-reveal,
+  .signin-line,
+  .theme-btn { transition: none; }
+
+  .signin-form { opacity: 1; transform: none; }
+
+  .signin-submit[aria-busy="true"]::after { display: none; animation: none; }
+  .signin-submit[aria-busy="true"] .signin-submit-mark { animation: none; }
+  .signin-spinner { animation-duration: 2.4s; }
+  .signin-error.is-shaking { animation: none; }
+}

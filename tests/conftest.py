@@ -96,6 +96,9 @@ async def build_runtime(tmp_path: Path, model: FakeModel) -> Runtime:
     config = AppConfig(db_path=str(tmp_path / "ctfagent.db"), project_root=REPO_ROOT)
     config = config.model_copy(
         update={
+            # 既有测试聚焦解题/引导链路，不关心登录态：默认关闭鉴权；
+            # 鉴权本身由 tests/test_auth.py 单独覆盖（在测试里显式启用）。
+            "auth": config.auth.model_copy(update={"enabled": False}),
             "agent": config.agent.model_copy(
                 update={"finalizer_enabled": False, "max_iterations": 50, "max_history_messages": 120}
             ),

@@ -23,6 +23,18 @@
     return parts.length ? '?' + parts.join('&') : '';
   }
 
+  /**
+   * 会话过期 / 未登录（HTTP 401）：统一跳转登录页，并带上当前页面地址与哈希路由，
+   * 登录成功后原路返回（登录页会校验 next 必须是站内相对路径）。
+   */
+  function redirectToLogin() {
+    try {
+      if (global.location.pathname.indexOf('/login') === 0) return;
+      var next = global.location.pathname + global.location.search + global.location.hash;
+      global.location.replace('/login?next=' + encodeURIComponent(next || '/'));
+    } catch (err) { /* ignore */ }
+  }
+
   /** 通用 JSON 请求；非 2xx 抛出带 status 的 Error */
   async function request(path, options) {
     var opts = Object.assign({ headers: {} }, options || {});
@@ -42,6 +54,7 @@
       throw netErr;
     }
 
+    if (res.status === 401) redirectToLogin();
     var raw = await res.text();
     var data = null;
     if (raw) {
@@ -64,10 +77,19 @@
 
   var api = {
     request: request,
+    redirectToLogin: redirectToLogin,
 
     health: function () { return request('/api/health'); },
     tools: function () { return request('/api/tools'); },
     agents: function () { return request('/api/agents'); },
+
+    /* ------------------------- 登录鉴权（auth） ------------------------- */
+    /** 鉴权状态：{enabled, authenticated, bootstrap, username, sessionTtlHours} */
+    authStatus: function () { return request('/api/auth/status'); },
+    /** 当前登录用户（未登录会触发 401 → 跳转登录页） */
+    authMe: function () { return request('/api/auth/me'); },
+    /** 退出登录：服务端销毁会话并清除 Cookie */
+    authLogout: function () { return request('/api/auth/logout', { method: 'POST' }); },
 
     getConfig: function () { return request('/api/config'); },
     // 默认写回本地配置文件（?persist=true）：下次启动直接读回，不再被重置。
@@ -431,6 +453,7 @@
       throw err;
     }
 
+    if (res.status === 401) redirectToLogin();
     if (!res.ok) {
       var text = '';
       try { text = await res.text(); } catch (e) { /* ignore */ }
@@ -530,6 +553,7 @@
       throw err;
     }
 
+    if (res.status === 401) redirectToLogin();
     if (!res.ok) {
       var text = '';
       try { text = await res.text(); } catch (e) { /* ignore */ }

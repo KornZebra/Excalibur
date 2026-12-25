@@ -9,20 +9,27 @@
 <link rel="stylesheet" href="css/style.css">
 <script>
 /* 主题预置（U1）：必须在样式生效前跑，避免首屏闪主题。
-   light 蓝白（默认）| dark 蓝暗 | retro 绿色复古 —— 详见 js/theme.js */
+   与登录页主题保持一致：登录成功时已把登录页主题写入 ctfa.theme；
+   若直接访问则回退读取 excalibur.login.theme，缺省明亮 —— 详见 js/theme.js */
 (function () {
-  var themes = ['light', 'dark', 'retro'];
+  var themes = ['light', 'dark'];
   var stored = null;
-  try { stored = window.localStorage.getItem('ctfa.theme'); } catch (e) { stored = null; }
+  try {
+    stored = window.localStorage.getItem('ctfa.theme')
+      || window.localStorage.getItem('excalibur.login.theme');
+  } catch (e) { stored = null; }
   var theme = themes.indexOf(stored) >= 0 ? stored : 'light';
-  if (!stored && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-    theme = 'dark';
-  }
   document.documentElement.setAttribute('data-theme', theme);
 })();
 </script>
+<!-- 主控制台动态背景：与登录页一脉相承的线条城市 + 粒子群，主题感知 -->
+<script type="importmap">
+{ "imports": { "three": "/vendor/three.module.min.js" } }
+</script>
 </head>
 <body>
+
+<canvas id="console-scene-canvas" aria-hidden="true"></canvas>
 
 <div id="app">
 
@@ -72,6 +79,10 @@
     <div class="topbar-right">
       <span class="chip" id="health-chip" data-tone="">● 连接中…</span>
       <span class="chip" id="mode-chip">多代理 · deep</span>
+      <span class="chip" id="auth-chip" hidden title="当前登录用户"></span>
+      <button type="button" class="icon-btn" id="btn-logout" title="退出登录" aria-label="退出登录" hidden>
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>
+      </button>
       <div class="theme-switch" id="theme-switch" role="group" aria-label="主题切换"></div>
       <button type="button" class="icon-btn" id="btn-minimal" title="极简隐藏模式（新窗口）" aria-label="极简隐藏模式">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>
@@ -416,5 +427,14 @@
 <script src="js/config.js"></script>
 <script src="js/models.js"></script>
 <script src="js/app.js"></script>
+<script type="module">
+  import { mountConsoleScene } from './js/console-scene.js';
+  const bgCanvas = document.getElementById('console-scene-canvas');
+  if (bgCanvas) {
+    try {
+      window.CTFA.consoleScene = mountConsoleScene(bgCanvas);
+    } catch (err) { /* WebGL 不可用时静默降级为纯色背景 */ }
+  }
+</script>
 </body>
 </html>

@@ -11,15 +11,18 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .api import (
     routes_admin,
     routes_agent,
     routes_attachments,
+    routes_auth,
     routes_challenge,
     routes_competition,
     routes_config,
@@ -29,6 +32,7 @@ from .api import (
     routes_stats,
     routes_steer,
 )
+from .auth import COOKIE_NAME, AuthManager
 from .config import AppConfig, get_config
 from .constants import APP_NAME, COMPLIANCE_STATEMENT, PRODUCT_FULL, __version__
 from .runtime import Runtime
@@ -38,6 +42,26 @@ logger = logging.getLogger(__name__)
 
 def _web_dir(config: AppConfig) -> Path:
     return config.project_root / "web"
+
+
+#: 未登录时也放行的路径（登录页自身与其静态资源、鉴权接口）
+_AUTH_PUBLIC_EXACT = frozenset(
+    {"/login", "/login.html", "/favicon.ico", "/logo.png", "/avatar-user.jpg"}
+)
+_AUTH_PUBLIC_PREFIXES = ("/api/auth/", "/css/", "/js/", "/vendor/")
+
+
+def _is_public_path(path: str) -> bool:
+    return path in _AUTH_PUBLIC_EXACT or path.startswith(_AUTH_PUBLIC_PREFIXES)
+
+
+def _safe_next(next_path: str | None) -> str:
+    """只接受站内相对路径，避免开放重定向。"""
+    if not next_path or not next_path.startswith("/") or next_path.startswith("//"):
+        return "/"
+    if next_path.startswith("/login"):
+        return "/"
+    return next_path
 
 
 @asynccontextmanager
@@ -68,6 +92,8 @@ def create_app(config: AppConfig | None = None, *, approver: Any = None) -> Fast
     )
     app.state.config = config
     app.state.approver = approver
+    # 登录鉴权：内存会话 + 失败限流；配置变化时由路由同步 update_config
+    app.state.auth = AuthManager(config.auth)
 
     app.add_middleware(
         CORSMiddleware,
@@ -87,10 +113,41 @@ def create_app(config: AppConfig | None = None, *, approver: Any = None) -> Fast
         """
         response = await call_next(request)
         path = request.url.path
-        if path == "/" or path.startswith("/js/") or path.startswith("/css/"):
+        if path in ("/", "/login", "/login.html") or path.startswith("/js/") or path.startswith("/css/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
 
+    @app.middleware("http")
+    async def _auth_gate(request: Request, call_next: Any) -> Response:
+        """登录鉴权闸门（``auth.enabled=False`` 时直接放行）。
+
+        - 已登录（有效会话 Cookie）：放行；
+        - 未登录访问页面：302 到 ``/login?next=...``；
+        - 未登录访问 ``/api/*``（鉴权接口除外）：401 JSON；
+        - 登录页自身与静态资源始终放行，否则登录页无法加载。
+        """
+        manager: AuthManager = request.app.state.auth
+        if not manager.enabled or request.method == "OPTIONS":
+            return await call_next(request)
+
+        path = request.url.path
+        session = manager.get_session(request.cookies.get(COOKIE_NAME))
+        if path in ("/login", "/login.html"):
+            if session is not None:
+                return RedirectResponse(_safe_next(request.query_params.get("next")), status_code=302)
+            return await call_next(request)
+        if session is not None or _is_public_path(path):
+            return await call_next(request)
+
+        if path.startswith("/api/") or path.startswith("/docs") or path.startswith("/redoc") or path.startswith("/openapi.json"):
+            return JSONResponse({"detail": "未登录或会话已过期，请先登录"}, status_code=401)
+
+        if request.method in ("GET", "HEAD"):
+            target = path + (f"?{request.url.query}" if request.url.query else "")
+            return RedirectResponse(f"/login?next={quote(target, safe='/?=&')}", status_code=302)
+        return JSONResponse({"detail": "未登录或会话已过期，请先登录"}, status_code=401)
+
+    app.include_router(routes_auth.router)
     app.include_router(routes_agent.router)
     app.include_router(routes_admin.router)
     app.include_router(routes_attachments.router)
@@ -108,9 +165,22 @@ def create_app(config: AppConfig | None = None, *, approver: Any = None) -> Fast
 
     web_dir = _web_dir(config)
     if web_dir.is_dir():
+        login_file = web_dir / "login.html"
+        if login_file.is_file():
+
+            @app.get("/login", include_in_schema=False)
+            async def login_page() -> FileResponse:
+                """登录页（鉴权闸门会在已登录时把 /login 302 回工作台）。"""
+                return FileResponse(login_file, media_type="text/html; charset=utf-8")
+
         # 挂在最后：API 路由优先匹配，其余落到静态前端（html=True 使 / 命中 index.html）
         app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="web")
         logger.info("已挂载静态前端：%s", web_dir)
+        if config.auth.enabled and not (config.auth.password or "").strip():
+            logger.warning(
+                "已启用登录鉴权但尚未设置管理员密码：首次打开 /login 将引导初始化（写入 %s 的 auth 段）。",
+                config.config_path or (config.project_root / "config.yaml"),
+            )
     else:  # pragma: no cover - 前端缺失时的提示
 
         @app.get("/")

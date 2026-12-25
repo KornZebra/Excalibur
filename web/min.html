@@ -12,7 +12,7 @@
 /* 极简隐藏模式（U10/U11）：沿用主界面保存的主题；缺省用暗色（更隐蔽）。
    必须在样式生效前设置，避免首屏闪主题。 */
 (function () {
-  var themes = ['light', 'dark', 'retro'];
+  var themes = ['light', 'dark'];
   var stored = null;
   try { stored = window.localStorage.getItem('ctfa.theme'); } catch (e) { stored = null; }
   document.documentElement.setAttribute('data-theme',
