@@ -7,7 +7,7 @@
 **AI 原生 CTF 自主解题智能体平台**
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.1.0-2ea44f?style=for-the-badge" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-1.3.0-2ea44f?style=for-the-badge" alt="Version" />
   <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-109989?style=for-the-badge&logo=FASTAPI&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite" />
@@ -60,6 +60,7 @@
 | 📊 **数据看板** | Flag 捕获、工具调用、趋势与分类分布，按项目维度聚合 |
 | 🕶️ **极简隐藏模式** | 独立窗口的轻量对话界面，含编解码工具箱伪装面 |
 | 🧹 **文本安全** | 孤立代理字符清洗（四道闸门），避免脏文件名导致模型调用崩溃 |
+| 📄 **WP 一键导出** | 右侧栏 WP 面板预览 writeup，一键下载 Markdown 或 Word（.docx） |
 
 ---
 
@@ -69,7 +70,7 @@
   <tr>
     <td width="50%">
       <img src="docs/screenshots/readme_chat.png" alt="对话界面" />
-      <br /><sub><b>对话界面</b>：题目分类快捷入口、项目 / 审查模式 / 模型一键切换</sub>
+      <br /><sub><b>对话界面</b>：题目分类快捷入口、项目 / 审查模式 / 模型一键切换，右侧 WP 面板一键导出 Markdown / Word</sub>
     </td>
     <td width="50%">
       <img src="docs/screenshots/readme_model.png" alt="模型选择" />

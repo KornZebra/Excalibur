@@ -31,6 +31,7 @@ from .api import (
     routes_projects,
     routes_stats,
     routes_steer,
+    routes_writeup,
 )
 from .auth import COOKIE_NAME, AuthManager
 from .config import AppConfig, get_config
@@ -162,6 +163,8 @@ def create_app(config: AppConfig | None = None, *, approver: Any = None) -> Fast
     app.include_router(routes_stats.router)
     # 运行中引导（Steering）：统一消息入口 / 会话事件流 / 状态 / 取消
     app.include_router(routes_steer.router)
+    # 会话 WP 下载：Markdown / Word（.docx）
+    app.include_router(routes_writeup.router)
 
     web_dir = _web_dir(config)
     if web_dir.is_dir():

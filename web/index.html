@@ -296,6 +296,7 @@
     <div class="seg seg-sm" id="right-tabs" role="tablist" aria-label="右侧栏">
       <button type="button" data-tab="facts" class="on" role="tab">黑板</button>
       <button type="button" data-tab="flags" role="tab">Flag</button>
+      <button type="button" data-tab="wp" role="tab">WP</button>
     </div>
 
     <div class="tabpane pane-grow" data-pane="facts">
@@ -306,6 +307,22 @@
 
     <div class="tabpane pane-grow" data-pane="flags" hidden>
       <ul class="list scroll" id="flag-list"></ul>
+    </div>
+
+    <div class="tabpane pane-grow" data-pane="wp" hidden>
+      <div class="wp-card">
+        <div class="wp-card-head">
+          <span class="wp-card-title">题目 Writeup</span>
+          <span class="badge" id="wp-badge">未生成</span>
+        </div>
+        <div class="wp-meta" id="wp-meta">选择会话后查看 WP</div>
+        <div class="wp-actions">
+          <button type="button" class="btn primary wp-btn" id="wp-download-md" disabled>下载 Markdown (.md)</button>
+          <button type="button" class="btn wp-btn" id="wp-download-docx" disabled>下载 Word (.docx)</button>
+        </div>
+        <p class="wp-hint">WP 由会话中生成的 writeup.md 提供，支持 Markdown 与 Word 两种格式直接下载。</p>
+      </div>
+      <div class="wp-preview md" id="wp-preview" hidden></div>
     </div>
 
   </aside>

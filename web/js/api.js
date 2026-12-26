@@ -153,6 +153,15 @@
     },
     messages: function (id) { return request('/api/conversations/' + encodeURIComponent(id) + '/messages'); },
 
+    /* ------------------------ 会话 WP（writeup） ------------------------ */
+    /** 查询会话 WP 元信息：{available, title, size, updatedAt, preview, truncated, download:{md,docx}} */
+    writeup: function (id) { return request('/api/conversations/' + encodeURIComponent(id) + '/writeup'); },
+    /** 会话 WP 下载地址（format: md | docx；带 Content-Disposition，可直接触发下载） */
+    writeupUrl: function (id, format) {
+      return '/api/conversations/' + encodeURIComponent(id) + '/writeup/download?format='
+        + encodeURIComponent(format === 'docx' ? 'docx' : 'md');
+    },
+
     /* ------------------------ 模型选择（DSH ModelSelect） ------------------------ */
     /** 模型目录：{models:[{id,name,model,provider,baseUrl,hasKey,isDefault}], defaultChannel} */
     models: function () { return request('/api/models'); },

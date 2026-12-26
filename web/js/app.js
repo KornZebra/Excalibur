@@ -34,6 +34,7 @@
     factQuery: '',
     factKey: null,
     flags: [],
+    writeup: null,              // 当前会话 WP 元信息（null=未加载）
 
     // 运行态
     running: false,
@@ -338,6 +339,90 @@
       li.appendChild(main);
       box.appendChild(li);
     });
+  }
+
+  /* ------------------------------ 会话 WP ------------------------------ */
+  function formatBytes(n) {
+    if (n === null || n === undefined || isNaN(Number(n))) return '';
+    n = Number(n);
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  function resetWriteup() {
+    state.writeup = null;
+    renderWriteup();
+  }
+
+  async function loadWriteup() {
+    if (!state.conversationId) { resetWriteup(); return; }
+    var cid = state.conversationId;
+    try {
+      var res = await CTFA.api.writeup(cid);
+      if (state.conversationId !== cid) return;   // 会话已切换，丢弃过期响应
+      state.writeup = res || { available: false };
+    } catch (err) {
+      if (state.conversationId !== cid) return;
+      state.writeup = { available: false, reason: (err && err.message) || '加载 WP 失败' };
+    }
+    renderWriteup();
+  }
+
+  function renderWriteup() {
+    if (!refs.wpMeta || !refs.wpBadge) return;
+    var w = state.writeup;
+    var available = !!(w && w.available);
+    var canDownload = available && !!state.conversationId;
+    if (refs.wpMd) refs.wpMd.disabled = !canDownload;
+    if (refs.wpDocx) refs.wpDocx.disabled = !canDownload;
+
+    if (!state.conversationId) {
+      refs.wpBadge.textContent = '未选择';
+      refs.wpBadge.className = 'badge badge-chip';
+      refs.wpMeta.textContent = '选择会话后查看 WP';
+      refs.wpPreview.hidden = true;
+      refs.wpPreview.textContent = '';
+      return;
+    }
+    if (!available) {
+      refs.wpBadge.textContent = '未生成';
+      refs.wpBadge.className = 'badge badge-off';
+      refs.wpMeta.textContent = (w && w.reason) || '该会话尚未生成 WP（writeup.md）';
+      refs.wpPreview.hidden = true;
+      refs.wpPreview.textContent = '';
+      return;
+    }
+    refs.wpBadge.textContent = '已生成';
+    refs.wpBadge.className = 'badge badge-on';
+    var parts = [];
+    if (w.title) parts.push('《' + w.title + '》');
+    if (w.size !== undefined) parts.push(formatBytes(w.size));
+    if (w.updatedAt) parts.push('更新于 ' + fmtDateTime(w.updatedAt));
+    refs.wpMeta.textContent = parts.join(' · ') || 'WP 已生成';
+    if (w.preview) {
+      var html = CTFA.markdown.render(w.preview);
+      if (w.truncated) html += '<p class="li-sub">（预览已截断，完整内容请下载查看）</p>';
+      refs.wpPreview.innerHTML = html;
+      refs.wpPreview.hidden = false;
+    } else {
+      refs.wpPreview.hidden = true;
+      refs.wpPreview.textContent = '';
+    }
+  }
+
+  function downloadWriteup(format) {
+    if (!state.conversationId || !state.writeup || !state.writeup.available) return;
+    var fmt = format === 'docx' ? 'docx' : 'md';
+    var url = (state.writeup.download && state.writeup.download[fmt])
+      || CTFA.api.writeupUrl(state.conversationId, fmt);
+    var a = doc.createElement('a');
+    a.href = url;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    doc.body.appendChild(a);
+    a.click();
+    doc.body.removeChild(a);
   }
 
   function renderChallengeSelect() {
@@ -729,7 +814,9 @@
     if (CTFA.hitl && typeof CTFA.hitl.loadReviewer === 'function') CTFA.hitl.loadReviewer();
     state.factKey = null;
     state.messages = [];
+    state.writeup = null;
     refs.factDetail.textContent = '';
+    renderWriteup();
     // 切换会话：断开旧会话的事件流并复位引导视图状态
     abortSteerStream();
     state.steer.lastEventId = 0;
@@ -772,6 +859,7 @@
     }
     loadFacts();
     loadFlags();
+    loadWriteup();
     // 刷新/重连恢复：任务运行中 + 队列视图（角标与计数）
     recoverSteerState();
   }
@@ -785,6 +873,7 @@
     state.facts = [];
     state.flags = [];
     state.factKey = null;
+    state.writeup = null;
     state.runId = null;
     abortSteerStream();
     state.steer.lastEventId = 0;
@@ -796,6 +885,7 @@
     renderConversations();
     renderFacts();
     renderFlags();
+    renderWriteup();
     renderRunStatus();
     refs.input.focus();
   }
@@ -1349,6 +1439,8 @@
         CTFA.timeline.setToolResult(d);
         // flag_submit 成功后自动刷新 flag 列表
         if (d.name === 'flag_submit' && !d.isError) loadFlags();
+        // report_generate 生成 writeup 后自动刷新 WP 面板
+        if (d.name === 'report_generate' && !d.isError) loadWriteup();
       },
 
       /* 子代理流式文本 */
@@ -1496,7 +1588,13 @@
         if (p.getAttribute('data-pane') === tab) p.removeAttribute('hidden');
         else p.setAttribute('hidden', '');
       });
+      // 切到 WP 面板时刷新一次（WP 可能在后台生成/更新）
+      if (tab === 'wp') loadWriteup();
     });
+
+    // WP 下载（Markdown / Word）
+    if (refs.wpMd) refs.wpMd.addEventListener('click', function () { downloadWriteup('md'); });
+    if (refs.wpDocx) refs.wpDocx.addEventListener('click', function () { downloadWriteup('docx'); });
 
     // facts 搜索
     refs.factSearch.addEventListener('input', function () {
@@ -1705,6 +1803,11 @@
       factList: $('fact-list'),
       factDetail: $('fact-detail'),
       flagList: $('flag-list'),
+      wpBadge: $('wp-badge'),
+      wpMeta: $('wp-meta'),
+      wpMd: $('wp-download-md'),
+      wpDocx: $('wp-download-docx'),
+      wpPreview: $('wp-preview'),
       timeline: $('timeline'),
       tlInner: $('tl-inner'),
       scrollBottom: $('scroll-bottom'),
@@ -1825,6 +1928,7 @@
     loadConfig();
     loadFacts();
     loadFlags();
+    loadWriteup();
 
     // 供调试与扩展使用（在控制台可直接查看状态）
     CTFA.state = state;

@@ -593,6 +593,33 @@ select:focus, .search:focus, .modal-input:focus, textarea:focus {
 .detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .detail-body { margin-top: 6px; color: var(--text-dim); }
 
+/* 右侧栏 · WP 面板（会话 writeup 下载：Markdown / Word） */
+.wp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg-glass-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.wp-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wp-card-title { font-size: 13px; font-weight: 650; color: var(--text); }
+.wp-meta { font-size: 12px; line-height: 1.6; color: var(--muted); word-break: break-word; }
+.wp-actions { display: flex; flex-direction: column; gap: 8px; }
+.wp-btn { width: 100%; }
+.wp-hint { margin: 0; font-size: 11px; line-height: 1.6; color: var(--muted); }
+.wp-preview {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.wp-preview[hidden] { display: none; }
+
 .flag-value { color: var(--accent); word-break: break-all; }
 .challenge-card {
   background: var(--bg-glass-2);

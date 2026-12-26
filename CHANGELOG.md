@@ -3,6 +3,45 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 所有机制类改动均带独立开关，关闭即退回旧行为，升级不需要改配置。
 
+## [1.3.0] - 2026-12-26
+
+### 新增 · 会话 WP 一键导出（Markdown / Word）
+
+- 后端新增 `ctfagent/writeup_export.py`：按与 `report_generate` 落盘一致的规则定位会话 WP
+  （绑定题目 → `workspace/challenge/<challenge_id>/writeup.md`；未绑定题目 →
+  `workspace/conversations/<conversation_id>/work/writeup.md`；标准文件缺失时回退同目录最新
+  `writeup*.md`），并实现纯本地 Markdown → Word(`.docx`) 转换（标题、段落、有序/无序列表、
+  表格、代码块、引用、分割线、行内加粗/代码/链接，中文字体与代码字体适配）。
+- 后端新增 `ctfagent/api/routes_writeup.py` 并注册到 `app.py`：
+  `GET /api/conversations/{id}/writeup` 返回 WP 是否可用、标题、大小、更新时间、预览文本与下载地址；
+  `GET /api/conversations/{id}/writeup/download?format=md|docx` 以 `Content-Disposition: attachment`
+  下发文件（`md` 为 `text/markdown`，`docx` 为 OOXML），未生成 WP 返回 404，鉴权沿用全局登录闸门。
+- 前端右侧栏新增 **WP** 标签（黑板 / Flag / WP）：展示生成状态徽标、WP 标题/大小/更新时间、
+  内容预览（Markdown 渲染），以及「下载 Markdown (.md)」「下载 Word (.docx)」按钮；
+  未选择会话或未生成 WP 时按钮置灰并给出原因；会话运行中 `report_generate` 完成后自动刷新。
+- 依赖新增 `python-docx>=1.1`（`pyproject.toml`）。
+
+### 增强 · Docker 镜像预装 CTF 常用工具链
+
+- `docker/Dockerfile` 在原有侦察工具基础上预装常用 CTF 命令行环境：
+  - 流量/取证/隐写：`tshark`、`binwalk`、`foremost`、`steghide`、`libimage-exiftool-perl`、
+    `fcrackzip`、`pdfcrack`、`zbar-tools`；
+  - 逆向/调试/Pwn：`gdb`、`gdb-multiarch`、`libc6-dbg`、`qemu-user`、`gcc`、
+    `pwntools`（含 `checksec`）、`ROPgadget`、`one_gadget`、`zsteg`、`pwndbg`；
+  - 密码：`hashcat`、`john`、`z3-solver`、`pycryptodome`；
+  - Web/信息收集：`sqlmap`、`ffuf`、`dirb`、`whatweb`、`wafw00f`、`whois`、`dnsrecon`、`ruby`。
+- `pwndbg`（GDB 增强）随构建上下文内置源码（`docker/pwndbg.tar.gz`）与 `pt-dump` 依赖
+  （`docker/pt-dump.tar.gz`），无需在构建阶段访问 GitHub；通过 `/usr/local/bin/gdb` /
+  `gdb-multiarch` 包装脚本设置 `PYTHONHOME=/usr/local` 解决 gdb 内嵌 Python 标准库路径不匹配，
+  并设置 `PWNDBG_NO_AUTOUPDATE=1` 关闭联网自更新。
+- 构建期 apt / PyPI / RubyGems 源可切换为国内镜像（当前 Dockerfile 使用阿里云镜像）。
+
+### 文档
+
+- README 界面预览截图更新为 v1.3.0 新版前端 UI（含右侧栏 WP 面板、模型下拉与配置页模型卡片），
+  并在核心特性表补充「WP 一键导出」条目。
+- 版本号统一升级：`ctfagent/constants.py` 的 `__version__` 与 `pyproject.toml` 均为 `1.3.0`。
+
 ## [1.2.0] - 2026-12-25
 
 ### 新增 · 登录鉴权与赛博风格登录页
