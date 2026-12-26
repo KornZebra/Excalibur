@@ -66,11 +66,14 @@
 
 ## 📸 界面预览
 
+<img src="docs/screenshots/readme_login.png" alt="登录页" />
+<p align="center"><sub><b>登录页</b>：赛博风格粒子场景（群山 → 城市 → EXCALIBUR → 湖中剑），暗色 / 明亮双主题，PBKDF2 管理员鉴权</sub></p>
+
 <table>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/readme_chat.png" alt="对话界面" />
-      <br /><sub><b>对话界面</b>：题目分类快捷入口、项目 / 审查模式 / 模型一键切换，右侧 WP 面板一键导出 Markdown / Word</sub>
+      <br /><sub><b>对话界面（暗色主题）</b>：题目分类快捷入口、项目 / 审查模式 / 模型一键切换，右侧 WP 面板一键导出 Markdown / Word</sub>
     </td>
     <td width="50%">
       <img src="docs/screenshots/readme_model.png" alt="模型选择" />
