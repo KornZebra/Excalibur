@@ -8,6 +8,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/Version-1.3.0-2ea44f?style=for-the-badge" alt="Version" />
+  <a href="https://github.com/KornZebra/Excalibur/releases"><img src="https://img.shields.io/github/downloads/KornZebra/Excalibur/total?style=for-the-badge&logo=github&label=downloads&labelColor=161b22&color=2ea043" alt="downloads"></a>
   <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-109989?style=for-the-badge&logo=FASTAPI&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite" />
