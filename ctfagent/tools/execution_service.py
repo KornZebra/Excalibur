@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,6 +343,108 @@ class ExecutionService:
         return self._guard(outcome, tool=tool, workspace=workspace, record=record)
 
     # ------------------------------------------------------------------
+    def _write_runner_script(self, recipe: ToolRecipe, workspace: Path) -> Path:
+        """把内联脚本隔离写入工作区（每次执行前覆盖，保证与 YAML 定义一致）。"""
+        suffix = ".py" if recipe.runner == "python" else ".sh"
+        safe = "".join(ch if ch.isalnum() or ch in "_-." else "_" for ch in recipe.name)
+        target = workspace / ".custom_tools" / f"{safe}{suffix}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(recipe.script, encoding="utf-8")
+        return target
+
+    async def _execute_programmable(
+        self,
+        recipe: ToolRecipe,
+        arguments: dict[str, Any],
+        ctx: ToolContext,
+        *,
+        record: ExecutionRecord | None = None,
+    ) -> ToolOutcome:
+        """python / bash / http 三类可编程自定义工具的执行路径。"""
+        workspace = ctx.resolved_workspace()
+        if recipe.runner == "http":
+            return await self._execute_http_recipe(recipe, arguments, ctx, record=record)
+
+        script_path = self._write_runner_script(recipe, workspace)
+        # bash 侧把反斜杠当转义符：统一以正斜杠传入（POSIX 路径无反斜杠，等价无害）
+        script_arg = str(script_path).replace("\\", "/")
+        argv = [sys.executable if recipe.runner == "python" else "bash", script_arg]
+        env = dict(recipe.env or {})
+        for name, value in (arguments or {}).items():
+            if value is None or value == "":
+                continue
+            key = "CTFA_ARG_" + re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()
+            env[key] = str(value)
+
+        preview = command_preview(argv)
+        if record is not None:
+            record.command = preview
+            record.meta["argv"] = argv
+            record.meta["runner"] = recipe.runner
+            record.meta["scriptPath"] = str(script_path)
+        await ctx.notify("progress", {"stage": "tool_start", "message": f"$ {preview}", "tool": recipe.name})
+
+        log_path = self.config.outputs_dir() / f"{(record.id if record else new_id('exec_'))}.log"
+        result = await self.executor.run(
+            argv,
+            cwd=workspace,
+            env=env or None,
+            log_file=log_path,
+            cancel_event=record.cancel_event if record else None,
+            timeout=float(self._effective_timeout(recipe)),
+            no_output_timeout=float(self.config.agent.no_output_timeout_seconds),
+        )
+        if record is not None:
+            record.exit_code = result.exit_code
+            record.log_file = result.log_file
+            record.status = result.status()
+        return self._process_result_to_outcome(result, recipe=recipe, preview=preview)
+
+    async def _execute_http_recipe(
+        self,
+        recipe: ToolRecipe,
+        arguments: dict[str, Any],
+        ctx: ToolContext,
+        *,
+        record: ExecutionRecord | None = None,
+    ) -> ToolOutcome:
+        """HTTP 自定义工具：复用 http_observe 的逐跳留痕与范围校验。"""
+        from ..orchestrator.termination import check_target_scope
+        from ..webtraffic.observation import observe_http, traffic_store
+
+        def _template(text: str) -> str:
+            for name, value in (arguments or {}).items():
+                text = text.replace("{" + str(name) + "}", "" if value is None else str(value))
+            return text
+
+        url = _template(str(recipe.http.get("url") or "")).strip()
+        method = str(recipe.http.get("method") or "GET").upper()
+        challenge = await ctx.repos.challenges.get(ctx.challenge_id) if ctx.challenge_id else None
+        scope = check_target_scope({"target": url, "meta": (challenge or {}).get("meta") or {}})
+        if not scope.allowed:
+            return ToolOutcome.error(soft_failure(f"目标超出授权范围：{scope.reason}", tool=recipe.name))
+        headers = {str(k): _template(str(v)) for k, v in (recipe.http.get("headers") or {}).items()}
+        body = _template(str(recipe.http.get("body") or ""))
+        if record is not None:
+            record.command = f"{method} {url}"
+            record.meta["runner"] = "http"
+        await ctx.notify("progress", {"stage": "tool_start", "message": f"{method} {url}", "tool": recipe.name})
+        try:
+            result = observe_http(
+                traffic_store(ctx),
+                url=url,
+                method=method,
+                headers=headers,
+                body=body,
+                follow_redirects=bool(recipe.http.get("follow_redirects", True)),
+                timeout=float(recipe.timeout_seconds or 15.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - HTTP 错误软失败
+            return ToolOutcome.error(
+                soft_failure(f"HTTP 工具请求失败：{type(exc).__name__}: {exc}", tool=recipe.name)
+            )
+        return ToolOutcome.ok(json.dumps(result, ensure_ascii=False))
+
     async def _execute_recipe(
         self,
         recipe: ToolRecipe,
@@ -350,6 +454,9 @@ class ExecutionService:
         record: ExecutionRecord | None = None,
     ) -> ToolOutcome:
         workspace = ctx.resolved_workspace()
+        # ---- 可编程运行器：python / bash / http（P1-2）----
+        if recipe.runner in {"python", "bash", "http"}:
+            return await self._execute_programmable(recipe, arguments, ctx, record=record)
         try:
             argv = build_argv(
                 recipe, arguments or {}, project_root=self.config.project_root, workspace=workspace

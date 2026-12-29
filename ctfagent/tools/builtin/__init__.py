@@ -13,6 +13,7 @@ from typing import Any
 
 from ...config import AppConfig
 from ...models.types import ToolOutcome
+from ...webtraffic.observation import build_webtraffic_tools
 from ..registry import ToolDefinition, ToolRegistry
 from . import blackboard, challenge, flags, fs, idea_tools, platform, report, shell, todos, vision
 
@@ -680,6 +681,11 @@ def register_builtins(registry: ToolRegistry, config: AppConfig | None = None) -
     ]
     if config is None or config.state_v2.enabled:
         tools.extend(_ledger_tool_definitions())
+    tools.extend(build_webtraffic_tools())
+    # 知识库参考（P2）：kb_search / kb_read（自动注册进主循环工具集）
+    from .kb import build_kb_tools
+
+    tools.extend(build_kb_tools())
     registry.register_many(tools)
     platform.register(registry)
     return tools

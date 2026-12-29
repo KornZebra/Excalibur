@@ -7,8 +7,7 @@
 **AI 原生 CTF 自主解题智能体平台**
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.3.0-2ea44f?style=for-the-badge" alt="Version" />
-  <a href="https://github.com/KornZebra/Excalibur/releases"><img src="https://img.shields.io/github/downloads/KornZebra/Excalibur/total?style=for-the-badge&logo=github&label=downloads&labelColor=161b22&color=2ea043" alt="downloads"></a>
+  <img src="https://img.shields.io/badge/Version-1.4.0-2ea44f?style=for-the-badge" alt="Version" />
   <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-109989?style=for-the-badge&logo=FASTAPI&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite" />
@@ -61,7 +60,21 @@
 | 📊 **数据看板** | Flag 捕获、工具调用、趋势与分类分布，按项目维度聚合 |
 | 🕶️ **极简隐藏模式** | 独立窗口的轻量对话界面，含编解码工具箱伪装面 |
 | 🧹 **文本安全** | 孤立代理字符清洗（四道闸门），避免脏文件名导致模型调用崩溃 |
-| 📄 **WP 一键导出** | 右侧栏 WP 面板预览 writeup，一键下载 Markdown 或 Word（.docx） |
+| 📚 **知识库（KB）** | 导入优质 writeup（.md / 会话 WP 一键沉淀），SHA256 去重、技术标签加权检索；Agent 卡点时自动检索同类题参考，命中内容自动脱敏 flag 防泄题 |
+| 🩺 **模型健康池** | 多通道限流指数冷却（30s→300s）、按上下文窗口预算筛选与补全钳制、同优先级轮询（可配），`/api/models/health` 实时观测通道状态与用量 |
+| 🧩 **可编程自定义工具** | `python / bash / http` 三类 runner，脚本写工作区 `.custom_tools/`，参数经环境变量注入，复用超时 / 审查 / 留痕治理链路 |
+| 🗺️ **黑板作用域治理** | 黑板按「题目优先」作用域隔离；会话绑定题目时自动同步会话期结论进题目黑板，跨入口幂等一致 |
+
+---
+
+### 📚 知识库：把解题经验沉淀为可检索资产
+
+知识库是**跨题、跨会话的外源参考库**（与黑板/账本的会话内定位互补）：
+
+- **导入**：知识库页面上传 `.md` writeup（可多选），或把会话 WP 面板的成果一键沉淀；SHA256 去重，重复导入自动跳过
+- **打标**：导入时自动解析技术标签（30+ 词典：padding oracle、共模攻击、UAF、SSRF…）、推断题目分类、抽取摘要卡
+- **自动检索**：Agent 多轮尝试仍无进展时（研究账本 continuation 提示），自动用 `kb_search` 按分类 / 技术关键词检索同类题参考，`kb_read` 分页阅读；命中思路以 `reference` 类型记入研究账本
+- **安全边界**：检索摘要与工具读取一律抹除 flag（保留前缀 `<FLAG-REDACTED>`），防止他题 flag 泄题；完成判定只认工具证据，知识库内容不参与完成门
 
 ---
 
@@ -198,21 +211,22 @@ docker compose -f docker-compose.dev.yml up -d
 
 ```
 Excalibur/
-├── ctfagent/               # 后端核心：Agent 内核、API、存储、工具系统、竞赛引擎
-│   ├── agent/              #   ReAct 循环、调度器、上下文渲染、终止判定
-│   ├── api/                #   FastAPI 路由（对话 / 配置 / 模型 / 看板 / 竞赛）
-│   ├── storage/            #   SQLite 仓储层与迁移
-│   ├── tools/              #   工具注册与执行治理
-│   └── competition/        #   竞赛模式（文档解析、协议适配、引擎）
+├── ctfagent/               # 后端核心：Agent 内核、API、存储、工具系统
+│   ├── agent/              #   ReAct 循环、调度器、上下文渲染、终止判定、研究账本
+│   ├── api/                #   FastAPI 路由（对话 / 配置 / 模型 / 看板 / 知识库）
+│   ├── models/             #   模型客户端：弹性重试、通道健康池、token 预算估算
+│   ├── kb/                 #   知识库：writeup 解析导入、技术标签抽取、flag 脱敏
+│   ├── storage/            #   SQLite 仓储层与迁移（黑板作用域、FTS 检索）
+│   ├── tools/              #   工具注册与执行治理（含可编程自定义工具）
+│   └── competition/        #   竞赛模式引擎（文档解析、协议适配，API 层）
 ├── web/                    # 前端（原生 JS，无构建链）
 ├── agents/                 # 子代理角色定义（web / pwn / crypto / reverse / misc / recon）
 ├── tools/                  # 工具描述（YAML）
 ├── skills/                 # 技能包
-├── tests/                  # 测试用例
+├── tests/                  # 测试用例（约 380 项）
 ├── docker/                 # 容器化与练习靶场
 ├── docs/                   # 文档资源（logo、截图）
 ├── config.example.yaml     # 配置模板（全字段注释）
-├── challenges_export.json  # 题目定义快照（示例数据）
 └── run.py                  # 一键启动脚本
 ```
 

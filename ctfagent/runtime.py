@@ -131,6 +131,7 @@ class Runtime:
         model = ResilientModelClient(
             config.ai.ordered_channels(),
             emit=None,  # 运行期由 Runtime.broadcast 转发
+            spread=config.ai.spread_channels,
         )
 
         hitl = HITLManager(_effective_hitl_config(config), approver=approver, repos=repos)
@@ -241,7 +242,9 @@ class Runtime:
         if self.hitl.auditor is not None:
             self.hitl.auditor.refresh(new_config.hitl.audit_agent)
         self.registry.expose_all = not new_config.agent.tool_search_enabled
-        self.model = ResilientModelClient(new_config.ai.ordered_channels())
+        self.model = ResilientModelClient(
+            new_config.ai.ordered_channels(), spread=new_config.ai.spread_channels
+        )
         self.model.emit = self.broadcast
         asyncio.create_task(old_model.aclose())
         logger.info("配置已热更新（通道顺序：%s）", [c.name for c in new_config.ai.ordered_channels()])

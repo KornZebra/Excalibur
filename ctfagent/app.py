@@ -27,6 +27,7 @@ from .api import (
     routes_competition,
     routes_config,
     routes_data,
+    routes_kb,
     routes_models,
     routes_projects,
     routes_session_export,
@@ -159,6 +160,7 @@ def create_app(config: AppConfig | None = None, *, approver: Any = None) -> Fast
     # 模型目录 / 会话级模型选择 / 模型通道管理（DSH ModelSelect 对应能力）
     app.include_router(routes_models.router)
     app.include_router(routes_data.router)
+    app.include_router(routes_kb.router)
     app.include_router(routes_projects.router)
     # U14：数据看板统计（一次性聚合）
     app.include_router(routes_session_export.router)

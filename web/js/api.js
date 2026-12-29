@@ -327,6 +327,15 @@
         body: body || {}
       });
     },
+    /** 会话 WP 一键导入知识库（SHA256 去重） */
+    importSessionWriteup: function (id) {
+      return request('/api/kb/from-session/' + encodeURIComponent(id), { method: 'POST' });
+    },
+    /** 知识库检索（管理面板用） */
+    searchKb: function (q, opts) {
+      opts = opts || {};
+      return request('/api/kb/search?q=' + encodeURIComponent(q), { method: 'GET' });
+    },
     /** UI 展示用的安全路径：workspace 相对路径（绝不暴露服务器绝对路径） */
     displayPath: function (path) {
       var p = String(path || '');

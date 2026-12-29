@@ -63,8 +63,13 @@ class ModelClient(abc.ABC):
         *,
         on_delta: DeltaCallback | None = None,
         on_reasoning: DeltaCallback | None = None,
+        max_tokens: int | None = None,
     ) -> ModelResponse:
-        """发起一次对话补全，返回 :class:`ModelResponse`。"""
+        """发起一次对话补全，返回 :class:`ModelResponse`。
+
+        ``max_tokens`` 非空时覆盖通道默认 ``max_completion_tokens``（弹性层按
+        剩余窗口钳制补全预算，避免 输入+补全 超窗的硬失败）。
+        """
 
     async def aclose(self) -> None:  # pragma: no cover - 默认无资源
         return None
@@ -97,7 +102,11 @@ class OpenAICompatibleClient(ModelClient):
 
     # ------------------------------------------------------------------
     def _build_kwargs(
-        self, messages: list[ChatMessage], tools: list[dict[str, Any]] | None
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None,
+        *,
+        max_tokens_override: int | None = None,
     ) -> dict[str, Any]:
         chan = self.channel
         kwargs: dict[str, Any] = {
@@ -106,7 +115,7 @@ class OpenAICompatibleClient(ModelClient):
             # UTF-8 的孤立代理字符时，httpx 序列化请求体会抛
             # ``UnicodeEncodeError: surrogates not allowed``，整轮解题直接失败。
             "messages": clean_value([m.to_openai() for m in messages]),
-            "max_tokens": chan.max_completion_tokens,
+            "max_tokens": int(max_tokens_override or chan.max_completion_tokens),
             "stream": True,
         }
         if self._stream_options_supported:
@@ -129,8 +138,9 @@ class OpenAICompatibleClient(ModelClient):
         *,
         on_delta: DeltaCallback | None = None,
         on_reasoning: DeltaCallback | None = None,
+        max_tokens: int | None = None,
     ) -> ModelResponse:
-        kwargs = self._build_kwargs(messages, tools)
+        kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
         try:
             return await self._chat_stream(kwargs, messages, on_delta, on_reasoning)
         except Exception as exc:  # noqa: BLE001 - 需要按错误类型降级重试
@@ -139,7 +149,7 @@ class OpenAICompatibleClient(ModelClient):
             if self._stream_options_supported and ("stream_options" in text or "include_usage" in text):
                 logger.debug("通道 %s 不支持 stream_options，降级重试", self.channel.name)
                 self._stream_options_supported = False
-                kwargs = self._build_kwargs(messages, tools)
+                kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
                 return await self._chat_stream(kwargs, messages, on_delta, on_reasoning)
             raise
 

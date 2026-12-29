@@ -17,6 +17,11 @@ from typing import Any
 
 from ..config import ChannelConfig, secret_problem
 from .client import ModelClient, build_model_client
+from .health import (
+    MIN_COMPLETION_ROOM_TOKENS,
+    ModelHealthPool,
+    estimate_request_tokens,
+)
 from .types import ChatMessage, ModelResponse
 
 logger = logging.getLogger(__name__)
@@ -111,12 +116,17 @@ class ResilientModelClient(ModelClient):
         policy: RetryPolicy | None = None,
         emit: EmitFn | None = None,
         client_factory: Callable[[ChannelConfig], ModelClient] = build_model_client,
+        spread: bool = False,
+        health: ModelHealthPool | None = None,
     ) -> None:
         if not channels:
             raise ValueError("至少需要一个 LLM 通道")
         self.channels = channels
         self.policy = policy or RetryPolicy(max_retries=channels[0].max_retries or 3)
         self.emit = emit
+        self.spread = spread
+        #: 通道健康池：限流冷却、窗口筛选、用量计量（P1-3）
+        self.health = health or ModelHealthPool(channels)
         self._factory = client_factory
         self._clients: dict[str, ModelClient] = {}
         self.channel = channels[0]
@@ -148,12 +158,23 @@ class ResilientModelClient(ModelClient):
         *,
         on_delta: Callable[[str], Any] | None = None,
         on_reasoning: Callable[[str], Any] | None = None,
+        max_tokens: int | None = None,
     ) -> ModelResponse:
         last_error: BaseException | None = None
-        total_channels = len(self.channels)
+        estimate = estimate_request_tokens(messages, tools)
+        candidates, plan_skips = self.health.plan_candidates(
+            self.channels, estimate_tokens=estimate, spread=self.spread
+        )
+        total_channels = len(candidates)
         skipped: list[str] = []
+        for reason in plan_skips:
+            skipped.append(reason)
+            await self._notify(
+                "progress",
+                {"stage": "channel_skipped", "message": reason},
+            )
 
-        for ch_index, channel in enumerate(self.channels):
+        for ch_index, channel in enumerate(candidates):
             problem = secret_problem(channel.api_key, channel.base_url)
             if problem:
                 # 绝不把星号占位符/明显无效的密钥发到服务商：那只会换来一个看不懂的 401。
@@ -173,17 +194,26 @@ class ResilientModelClient(ModelClient):
                 )
                 continue
             client = self._client_for(channel)
+            # 推理预算钳制：补全预算不超过「通道窗口 - 本次估算输入」，避免输入+补全超窗
+            room = max(MIN_COMPLETION_ROOM_TOKENS, channel.max_total_tokens - estimate)
+            completion_budget = min(max_tokens or channel.max_completion_tokens, room)
             retries = max(1, min(self.policy.max_retries, max(channel.max_retries, 1)))
             for attempt in range(1, retries + 1):
                 try:
                     response = await client.chat(
-                        messages, tools, on_delta=on_delta, on_reasoning=on_reasoning
+                        messages,
+                        tools,
+                        on_delta=on_delta,
+                        on_reasoning=on_reasoning,
+                        max_tokens=completion_budget,
                     )
                     self.last_channel = channel.name
                     self.channel = channel
+                    self.health.note_success(channel, response.usage)
                     return response
                 except Exception as exc:  # noqa: BLE001 - 按类型分流
                     last_error = exc
+                    self.health.note_failure(channel, exc)
                     if is_context_overflow_error(exc) and not isinstance(exc, ContextOverflowError):
                         await self._notify(
                             "progress",
@@ -217,7 +247,7 @@ class ResilientModelClient(ModelClient):
                         continue
                     break  # 换通道
             if ch_index < total_channels - 1:
-                next_channel = self.channels[ch_index + 1]
+                next_channel = candidates[ch_index + 1]
                 await self._notify(
                     "progress",
                     {
@@ -252,8 +282,10 @@ __all__ = [
     "CONTEXT_OVERFLOW_PATTERNS",
     "ContextOverflowError",
     "ModelCallError",
+    "ModelHealthPool",
     "ResilientModelClient",
     "RetryPolicy",
+    "estimate_request_tokens",
     "is_context_overflow_error",
     "is_retryable_error",
 ]

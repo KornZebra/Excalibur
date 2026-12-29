@@ -407,7 +407,13 @@
     var params = (row && row.parameters) || [];
     return [
       { name: 'name', label: '工具名（唯一）', value: row && row.name },
-      { name: 'command', label: '命令', value: row && row.command },
+      { name: 'runner', label: '运行器（command=命令模板 / python / bash / http）',
+        type: 'select', options: ['command', 'python', 'bash', 'http'], value: (row && row.runner) || 'command' },
+      { name: 'command', label: '命令（runner=command 时必填）', value: row && row.command },
+      { name: 'script', label: '脚本正文（runner=python/bash 时必填；参数经环境变量 CTFA_ARG_参数名 注入）',
+        type: 'textarea', rows: 6, value: row && row.script },
+      { name: 'http', label: 'HTTP 定义 JSON（runner=http 时必填，如 {"url":"http://127.0.0.1:8000/api/{id}","method":"GET"}）',
+        type: 'textarea', rows: 3, value: row && row.http ? JSON.stringify(row.http) : '' },
       { name: 'shortDescription', label: '一句话描述', value: row && (row.shortDescription || row.description) },
       { name: 'description', label: '详细描述', type: 'textarea', rows: 3, value: row && row.description },
       { name: 'parameters', label: '参数（每行一个：name|type|required|kind|position/flag/template|default|说明）',
@@ -459,11 +465,18 @@
   function buildToolPayload(values) {
     var payload = {
       name: String(values.name || '').trim(),
+      runner: String(values.runner || 'command').trim() || 'command',
       command: String(values.command || '').trim(),
+      script: String(values.script || ''),
       short_description: String(values.shortDescription || '').trim(),
       description: String(values.description || '').trim(),
       parameters: textToParams(values.parameters)
     };
+    var httpRaw = String(values.http || '').trim();
+    if (httpRaw) {
+      try { payload.http = JSON.parse(httpRaw); }
+      catch (err) { payload.http = { url: '' }; }
+    }
     if (values.acknowledge_risk) payload.acknowledge_risk = true;
     return payload;
   }

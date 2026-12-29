@@ -57,6 +57,10 @@
         <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
         <span>工具</span>
       </button>
+      <button type="button" class="tab" data-route="/kb">
+        <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>知识库</span>
+      </button>
       <button type="button" class="tab" data-route="/agents">
         <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
         <span>子代理</span>
@@ -69,12 +73,7 @@
         <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
         <span>项目</span>
       </button>
-      <button type="button" class="tab" data-route="/competition">
-        <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
-        <span>竞赛</span>
-      </button>
     </nav>
-
     <div class="topbar-right">
       <span class="chip" id="health-chip" data-tone="">● 连接中…</span>
       <span class="chip" id="mode-chip">多代理 · deep</span>
@@ -112,6 +111,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
         <span>工具</span>
       </button>
+      <button type="button" class="side-nav-item" data-route="/kb">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span>知识库</span>
+      </button>
       <button type="button" class="side-nav-item" data-route="/agents">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
         <span>子代理</span>
@@ -123,10 +126,6 @@
       <button type="button" class="side-nav-item" data-route="/projects">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M8 10v4"/><path d="M12 10v2"/><path d="M16 10v6"/></svg>
         <span>项目</span>
-      </button>
-      <button type="button" class="side-nav-item" data-route="/competition">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
-        <span>竞赛</span>
       </button>
     </nav>
 
@@ -230,6 +229,41 @@
       <div class="view-body" id="tools-view"></div>
     </section>
 
+    <!-- 知识库视图（P2） -->
+    <section class="view" data-view="kb" hidden>
+      <h2 class="view-title">知识库<span class="view-hint">外源优质 writeup · 解题卡点时 Agent 自动检索参考（参考 WP 中的 flag 属于其他题目，仅供思路参考）</span></h2>
+      <div class="admin-toolbar">
+        <button type="button" class="btn primary" id="btn-kb-import">＋ 导入 WP（.md 文件）</button>
+        <button type="button" class="btn" id="btn-kb-paste">粘贴文本导入</button>
+        <button type="button" class="btn" id="btn-kb-refresh">刷新</button>
+        <input type="file" id="kb-file-input" multiple accept=".md,.markdown,.txt" hidden>
+        <span class="admin-info" id="kb-summary">知识库把优质 WP 沉淀为可检索资产，按技术标签加权匹配</span>
+      </div>
+      <div class="admin-toolbar">
+        <input type="text" class="search" id="kb-search-input" placeholder="检索标题 / 技术标签 / 正文关键词（如 padding oracle、RSA 共模）" autocomplete="off" spellcheck="false" style="flex:1">
+        <select id="kb-category-filter" class="search" style="width:auto">
+          <option value="">全部分类</option>
+          <option value="crypto">crypto</option>
+          <option value="web">web</option>
+          <option value="pwn">pwn</option>
+          <option value="reverse">reverse</option>
+          <option value="misc">misc</option>
+        </select>
+        <button type="button" class="btn" id="btn-kb-search">检索</button>
+      </div>
+      <div id="kb-paste-box" class="wp-card" hidden>
+        <label class="export-field" for="kb-paste-title">标题（选填，缺省取正文首个一级标题）</label>
+        <input type="text" class="search" id="kb-paste-title" autocomplete="off">
+        <label class="export-field" for="kb-paste-text">Markdown 正文</label>
+        <textarea class="search" id="kb-paste-text" rows="10" spellcheck="false" placeholder="粘贴 writeup Markdown 全文…"></textarea>
+        <div class="wp-actions">
+          <button type="button" class="btn primary wp-btn" id="btn-kb-paste-submit">导入</button>
+          <button type="button" class="btn wp-btn" id="btn-kb-paste-cancel">取消</button>
+        </div>
+      </div>
+      <ul class="list scroll" id="kb-doc-list"></ul>
+    </section>
+
     <!-- 子代理视图 -->
     <section class="view" data-view="agents" hidden>
       <h2 class="view-title">子代理管理 <span class="view-hint"></span></h2>
@@ -282,12 +316,6 @@
       </div>
     </section>
 
-
-    <!-- 竞赛指挥台 -->
-    <section class="view" data-view="competition" hidden>
-      <div class="view-body" id="competition-view"></div>
-    </section>
-
   </main>
 
   <!-- ============================ 右侧栏 ============================ -->
@@ -319,8 +347,9 @@
         <div class="wp-actions">
           <button type="button" class="btn primary wp-btn" id="wp-download-md" disabled>下载 Markdown (.md)</button>
           <button type="button" class="btn wp-btn" id="wp-download-docx" disabled>下载 Word (.docx)</button>
+          <button type="button" class="btn wp-btn" id="wp-import-kb" disabled>导入知识库</button>
         </div>
-        <p class="wp-hint">WP 由会话中生成的 writeup.md 提供，支持 Markdown 与 Word 两种格式直接下载。</p>
+        <p class="wp-hint">WP 由会话中生成的 writeup.md 提供，支持 Markdown 与 Word 两种格式直接下载；导入知识库后可在同类题型卡壳时供 Agent 自动检索参考。</p>
       </div>
       <div class="wp-preview md" id="wp-preview" hidden></div>
     </div>
@@ -455,7 +484,7 @@
 <script src="js/hitl.js"></script>
 <script src="js/admin.js"></script>
 <script src="js/projects.js"></script>
-<script src="js/competition.js"></script>
+<script src="js/kb.js"></script>
 <script src="js/dashboard.js"></script>
 <script src="js/config.js"></script>
 <script src="js/models.js"></script>

@@ -215,6 +215,25 @@ def _reload_agents(runtime: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 模型健康池（P1-3）
+# ---------------------------------------------------------------------------
+@router.get("/api/models/health", summary="模型通道健康与用量（脱敏，不含 api_key）")
+async def model_health(request: Request) -> dict[str, Any]:
+    runtime = get_runtime(request)
+    model = getattr(runtime, "model", None)
+    pool = getattr(model, "health", None)
+    channels = list(getattr(model, "channels", []) or [])
+    snapshot = pool.snapshot() if pool is not None else []
+    return {
+        "channels": snapshot,
+        "lastChannel": getattr(model, "last_channel", ""),
+        "spread": bool(getattr(model, "spread", False)),
+        "ordered": [c.name for c in runtime.config.ai.ordered_channels()],
+        "windowTokens": {c.name: c.max_total_tokens for c in channels},
+    }
+
+
+# ---------------------------------------------------------------------------
 # 子代理路由
 # ---------------------------------------------------------------------------
 @router.get("/api/agents/markdown-agents", summary="列出子代理（含 custom 与解析错误）")
@@ -531,8 +550,15 @@ def _validate_tool_payload(body: dict[str, Any], *, default_name: str | None = N
             detail=f"工具名不合法：{name!r}（必须字母数字开头，仅含字母数字 _ . -）",
         )
     command = str(body.get("command") or "").strip()
-    if not command:
+    runner = str(body.get("runner") or "command").strip() or "command"
+    script = str(body.get("script") or "")
+    http_config = body.get("http") if isinstance(body.get("http"), dict) else {}
+    if not command and runner == "command":
         raise HTTPException(status_code=422, detail="command 不能为空")
+    if runner in {"python", "bash"} and not script.strip():
+        raise HTTPException(status_code=422, detail=f"runner={runner} 需要 script 正文")
+    if runner == "http" and not str((http_config or {}).get("url") or "").strip():
+        raise HTTPException(status_code=422, detail="runner=http 需要 http.url")
     short_description = str(body.get("short_description") or "").strip()
     if not short_description:
         raise HTTPException(status_code=422, detail="short_description 不能为空")
@@ -553,15 +579,25 @@ def _validate_tool_payload(body: dict[str, Any], *, default_name: str | None = N
         "description": str(body.get("description") or "").strip(),
         "enabled": bool(body.get("enabled", True)),
         "parameters": _serialize_parameters(body.get("parameters")),
+        "runner": runner,
+        "script": script,
+        "http": http_config or {},
     }
 
 
 def _tool_yaml_data(payload: dict[str, Any]) -> dict[str, Any]:
     data: dict[str, Any] = {
         "name": payload["name"],
-        "command": payload["command"],
         "short_description": payload["short_description"],
     }
+    if payload.get("runner") and payload["runner"] != "command":
+        data["runner"] = payload["runner"]
+    if payload.get("script"):
+        data["script"] = payload["script"]
+    if payload.get("http"):
+        data["http"] = payload["http"]
+    if payload.get("command"):
+        data["command"] = payload["command"]
     if payload["args"]:
         data["args"] = payload["args"]
     if payload["description"]:
@@ -599,6 +635,12 @@ def _recipe_to_dict(recipe: Any) -> dict[str, Any]:
         data["notes"] = recipe.notes
     if recipe.timeout_seconds is not None:
         data["timeout_seconds"] = recipe.timeout_seconds
+    if getattr(recipe, "runner", "command") != "command":
+        data["runner"] = recipe.runner
+    if getattr(recipe, "script", ""):
+        data["script"] = recipe.script
+    if getattr(recipe, "http", None):
+        data["http"] = dict(recipe.http)
 
     params: list[dict[str, Any]] = []
     for param in recipe.parameters:

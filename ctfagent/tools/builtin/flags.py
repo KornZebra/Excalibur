@@ -84,6 +84,27 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     if "{" in value and value.endswith("}"):
         fmt = value.split("{", 1)[0]
 
+    # ---- FLAG 复核闭环（P2）：同一会话重复提交同一 flag 时明确拦下，防止模型
+    # 把"重复提交"当"新进展"而伪报解题完成 ----
+    try:
+        prior = await ctx.repos.flags.list(conversation_id=ctx.conversation_id or "", limit=200) if ctx.conversation_id else []
+    except Exception:  # noqa: BLE001 - 查重失败不阻断记录
+        prior = []
+    duplicates = [row for row in prior if str(row.get("value") or "") == value]
+    if duplicates:
+        first = duplicates[0]
+        return ToolOutcome.error(
+            soft_failure(
+                f"该 flag 已在本会话提交过（记录 {first.get('id')}，来源 {first.get('source') or 'agent'}），"
+                "重复提交不构成新进展。",
+                tool="flag_submit",
+                hint=(
+                    "请用最简可复现命令重新核对该 flag 确实来自题目环境；"
+                    "若平台判定未通过，应回到利用链继续排查，而不是再次提交同一值。"
+                ),
+            )
+        )
+
     record = await ctx.repos.flags.add(
         value=value,
         conversation_id=ctx.conversation_id,

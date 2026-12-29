@@ -230,6 +230,9 @@ class AIConfig(BaseModel):
     channel_order: list[str] = Field(default_factory=list)
     #: 至少保留一个通道，否则运行期只能抛出「至少需要一个 LLM 通道」这类晦涩错误
     channels: dict[str, ChannelConfig] = Field(default_factory=lambda: {"main": ChannelConfig()})
+    #: 同优先级轮询（P1-3）：开启后多个健康通道按调用轮转起点，把限额压力摊开；
+    #: 关闭时保持「配置顺序即优先级」语义（仅限流冷却时才让位）
+    spread_channels: bool = False
 
     @field_validator("channels")
     @classmethod
@@ -273,6 +276,11 @@ class AgentConfig(BaseModel):
     tool_search_enabled: bool = False
     finalizer_enabled: bool = True
     max_finalizer_retries: int = 2
+    #: 宿主持有的长时研究闭环（默认对话路径生效；子代理由外层控制）
+    research_enabled: bool = True
+    research_max_requests: int = 200
+    research_deadline_seconds: float = 0.0
+    research_max_idle_stops: int = 3
     system_prompt_path: str = ""
     #: 用 config 覆盖/新增 Markdown 子代理定义（同 id 覆盖 agents/*.md）
     custom_agents: dict[str, Any] = Field(default_factory=dict)

@@ -493,6 +493,7 @@
     var canDownload = available && !!state.conversationId;
     if (refs.wpMd) refs.wpMd.disabled = !canDownload;
     if (refs.wpDocx) refs.wpDocx.disabled = !canDownload;
+    if (refs.wpKb) refs.wpKb.disabled = !canDownload;
 
     if (!state.conversationId) {
       refs.wpBadge.textContent = '未选择';
@@ -540,6 +541,28 @@
     doc.body.appendChild(a);
     a.click();
     doc.body.removeChild(a);
+  }
+
+  /** 会话 WP 一键导入知识库：来源可控（自产 WP），重复导入按 SHA256 去重 */
+  async function importWriteupToKb() {
+    if (!state.conversationId || !state.writeup || !state.writeup.available) return;
+    if (!refs.wpKb) return;
+    refs.wpKb.disabled = true;
+    refs.wpKb.textContent = '导入中…';
+    try {
+      var resp = await CTFA.api.importSessionWriteup(state.conversationId);
+      var docRow = (resp && resp.doc) || {};
+      if (resp && resp.duplicate) {
+        CTFA.timeline.notice('该 WP 已在知识库中（' + (docRow.title || docRow.id || '') + '），无需重复导入', 'info');
+      } else {
+        CTFA.timeline.notice('已导入知识库：《' + (docRow.title || '') + '》（' + (docRow.category || 'misc') + '，标签 ' + ((docRow.tags || []).join('/') || '无') + '）', 'info');
+      }
+    } catch (err) {
+      CTFA.timeline.notice('导入知识库失败：' + ((err && err.message) || err), 'error');
+    } finally {
+      refs.wpKb.disabled = false;
+      refs.wpKb.textContent = '导入知识库';
+    }
   }
 
   function renderChallengeSelect() {
@@ -709,6 +732,7 @@
   function applyRoute(path) {
     // 已移除的控制台路由：旧书签 / 已保存 hash 一律回落对话，避免空白页。
     if (path === '/challenges') path = '/chat';
+    if (path === '/competition') path = '/chat';   // 竞赛指挥台已移除
     var m = /^\/c\/(.+)$/.exec(path);
     if (m) {
       var id = decodeURIComponent(m[1]);
@@ -721,9 +745,9 @@
         return CTFA.projects.loadSummary(CTFA.projects.state.currentProjectId);
       });
     }
-    // M9：进入竞赛指挥台时加载竞赛/题目/黑板/能力
-    if (path === '/competition' && CTFA.competitionView && typeof CTFA.competitionView.load === 'function') {
-      CTFA.competitionView.load();
+    // P2：进入知识库视图时刷新文档列表
+    if (path === '/kb' && CTFA.kb && typeof CTFA.kb.load === 'function') {
+      CTFA.kb.load();
     }
     // U14：进入数据看板时拉取一次统计快照
     if (path === '/dashboard' && CTFA.dashboardView) {
@@ -1733,6 +1757,7 @@
     // WP 下载（Markdown / Word）
     if (refs.wpMd) refs.wpMd.addEventListener('click', function () { downloadWriteup('md'); });
     if (refs.wpDocx) refs.wpDocx.addEventListener('click', function () { downloadWriteup('docx'); });
+    if (refs.wpKb) refs.wpKb.addEventListener('click', importWriteupToKb);
 
     // 会话导出（JSONL）
     if (refs.exportDownload) refs.exportDownload.addEventListener('click', downloadSessionExport);
@@ -1948,6 +1973,7 @@
       wpMeta: $('wp-meta'),
       wpMd: $('wp-download-md'),
       wpDocx: $('wp-download-docx'),
+      wpKb: $('wp-import-kb'),
       wpPreview: $('wp-preview'),
       exportBadge: $('export-badge'),
       exportMeta: $('export-meta'),
@@ -1961,7 +1987,6 @@
       usageBadge: $('usage-badge'),
       notices: $('notices'),
       dashboardView: $('dashboard-view'),
-      competitionView: $('competition-view'),
       toolsView: $('tools-view'),
       agentsView: $('agents-view'),
       configPathHint: $('config-path-hint'),
@@ -1996,6 +2021,10 @@
         onAgentsReloaded: loadAgents,
         onToolsReloaded: loadTools
       });
+    }
+
+    if (CTFA.kb && typeof CTFA.kb.init === 'function') {
+      CTFA.kb.init();
     }
 
     if (CTFA.conversations && typeof CTFA.conversations.init === 'function') {

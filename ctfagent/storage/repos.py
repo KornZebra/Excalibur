@@ -6,17 +6,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from ..models.history import repair_tool_pairing
 from ..models.types import ChatMessage, ToolCall, Usage
-from ..scope import parse_scope
+from ..scope import CHALLENGE_PREFIX, CONVERSATION_PREFIX, parse_scope
 from ..state.clock import now_iso as _now_iso
 from ..state.clock import seconds_since as _seconds_since
 from ..textsafe import clean_text, clean_value
 from .db import Database
+
+logger = logging.getLogger(__name__)
 
 
 def new_id(prefix: str = "") -> str:
@@ -148,6 +152,21 @@ class ConversationRepo:
         )
         return await self.get(conversation_id)
 
+    # 绑定题目时把会话期黑板同步到题目作用域（复制、同 key 较新者胜、会话侧保留：
+    # 解绑/删题后历史结论仍在）。绑定动作有多个入口（升级/运行中自动归题/flag 归题），
+    # 统一收敛在 set_challenge 一处，避免「黑板突然清空」。
+    _FACT_SYNC_SQL = (
+        "INSERT INTO facts(scope, key, summary, body, tags, conversation_id, challenge_id, "
+        "created_at, updated_at) "
+        "SELECT ?, key, summary, body, tags, conversation_id, ?, created_at, updated_at "
+        "FROM facts WHERE scope=? "
+        "ON CONFLICT(scope, key) DO UPDATE SET "
+        "summary=excluded.summary, body=excluded.body, tags=excluded.tags, "
+        "conversation_id=excluded.conversation_id, challenge_id=excluded.challenge_id, "
+        "updated_at=excluded.updated_at "
+        "WHERE excluded.updated_at > facts.updated_at"
+    )
+
     async def set_challenge(self, conversation_id: str, challenge_id: str | None) -> dict[str, Any] | None:
         """绑定/解绑会话与题目；绑定后该会话的解题在题目工作区与上下文中进行。"""
         existing = await self.get(conversation_id)
@@ -157,6 +176,10 @@ class ConversationRepo:
             "UPDATE conversations SET challenge_id=?, updated_at=? WHERE id=?",
             (challenge_id, time.time(), conversation_id),
         )
+        if challenge_id and (existing.get("challengeId") or "") != challenge_id:
+            source_scope = f"{CONVERSATION_PREFIX}{conversation_id}"
+            target_scope = f"{CHALLENGE_PREFIX}{challenge_id}"
+            await self.db.execute(self._FACT_SYNC_SQL, (target_scope, challenge_id, source_scope))
         return await self.get(conversation_id)
 
     async def set_model(self, conversation_id: str, channel: str | None) -> dict[str, Any] | None:
@@ -919,6 +942,190 @@ def _normalize_hitl_decision(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class KbRepo:
+    """知识库（v14）：外源优质 writeup 的全局参考库。
+
+    正文 md 落盘 ``<db 目录>/kb/<id>.md``，库内只存元数据与摘要卡；
+    全文检索优先 FTS5 trigram（建表失败降级 LIKE）。
+    """
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self.body_dir = db.path.parent / "kb"
+        self._fts_ready: bool | None = None
+
+    @staticmethod
+    def _normalize(row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            tags = json.loads(row.get("tags") or "[]")
+        except (ValueError, TypeError):
+            tags = []
+        return {
+            "id": row["id"],
+            "title": row.get("title") or "",
+            "category": row.get("category") or "misc",
+            "tags": tags,
+            "summary": row.get("summary") or "",
+            "sourceType": row.get("source_type") or "external",
+            "sourceRef": row.get("source_ref") or "",
+            "sha256": row.get("sha256") or "",
+            "chars": int(row.get("chars") or 0),
+            "hits": int(row.get("hits") or 0),
+            "createdAt": float(row.get("created_at") or 0),
+            "updatedAt": float(row.get("updated_at") or 0),
+        }
+
+    async def ensure_fts(self) -> bool:
+        """懒初始化 FTS5（trigram）；不支持时返回 False，检索降级 LIKE。"""
+        if self._fts_ready is not None:
+            return self._fts_ready
+        try:
+            await self.db.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5("
+                "doc_id UNINDEXED, title, summary, body, tokenize='trigram')"
+            )
+            self._fts_ready = True
+        except Exception:  # noqa: BLE001 - 旧 SQLite 无 trigram → LIKE 兜底
+            logger.info("kb_fts trigram 不可用，知识库检索降级为 LIKE", exc_info=True)
+            self._fts_ready = False
+        return self._fts_ready
+
+    def body_path(self, doc_id: str) -> Path:
+        return self.body_dir / f"{doc_id}.md"
+
+    async def add(
+        self,
+        *,
+        title: str,
+        category: str,
+        tags: list[str],
+        summary: str,
+        source_type: str,
+        source_ref: str,
+        sha256: str,
+        body: str,
+    ) -> dict[str, Any]:
+        doc_id = new_id("kb_")
+        now = time.time()
+        self.body_dir.mkdir(parents=True, exist_ok=True)
+        path = self.body_path(doc_id)
+        path.write_text(body, encoding="utf-8")
+        await self.db.execute(
+            "INSERT INTO kb_docs(id, title, category, tags, summary, source_type, source_ref, "
+            "body_path, sha256, chars, hits, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)",
+            (
+                doc_id,
+                title,
+                category or "misc",
+                _dumps(tags),
+                summary,
+                source_type or "external",
+                source_ref,
+                f"kb/{doc_id}.md",
+                sha256,
+                len(body),
+                now,
+                now,
+            ),
+        )
+        await self._index(doc_id, title, summary, body)
+        return await self.get(doc_id) or {"id": doc_id}
+
+    async def _index(self, doc_id: str, title: str, summary: str, body: str) -> None:
+        if not await self.ensure_fts():
+            return
+        await self.db.execute("DELETE FROM kb_fts WHERE doc_id=?", (doc_id,))
+        await self.db.execute(
+            "INSERT INTO kb_fts(doc_id, title, summary, body) VALUES(?,?,?,?)",
+            (doc_id, title, summary, body[:200_000]),
+        )
+
+    async def get(self, doc_id: str) -> dict[str, Any] | None:
+        row = await self.db.fetchone("SELECT * FROM kb_docs WHERE id=?", (doc_id,))
+        return self._normalize(row) if row else None
+
+    async def list(self, *, limit: int = 100, category: str = "") -> list[dict[str, Any]]:
+        if category:
+            rows = await self.db.fetchall(
+                "SELECT * FROM kb_docs WHERE category=? ORDER BY updated_at DESC LIMIT ?",
+                (category, limit),
+            )
+        else:
+            rows = await self.db.fetchall(
+                "SELECT * FROM kb_docs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            )
+        return [self._normalize(r) for r in rows]
+
+    async def find_by_sha(self, sha256: str) -> dict[str, Any] | None:
+        row = await self.db.fetchone("SELECT * FROM kb_docs WHERE sha256=? LIMIT 1", (sha256,))
+        return self._normalize(row) if row else None
+
+    async def search(
+        self, query: str, *, limit: int = 5, category: str = "", tag: str = ""
+    ) -> list[dict[str, Any]]:
+        """检索摘要卡：FTS（title+summary+body）优先，LIKE 兜底；再按 category/tag 过滤。"""
+        query = (query or "").strip()
+        if not query:
+            return []
+        candidates: list[str] = []
+        if await self.ensure_fts():
+            terms = " OR ".join(f'"{t}"' for t in query.split() if t) or f'"{query}"'
+            try:
+                rows = await self.db.fetchall(
+                    "SELECT doc_id FROM kb_fts WHERE kb_fts MATCH ? ORDER BY rank LIMIT ?",
+                    (terms, max(limit * 3, 10)),
+                )
+                candidates = [str(r["doc_id"]) for r in rows]
+            except Exception:  # noqa: BLE001 - MATCH 语法问题 → LIKE
+                candidates = []
+        if not candidates:
+            like = f"%{query}%"
+            rows = await self.db.fetchall(
+                "SELECT id FROM kb_docs WHERE title LIKE ? OR summary LIKE ? OR tags LIKE ? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (like, like, like, max(limit * 3, 10)),
+            )
+            candidates = [str(r["id"]) for r in rows]
+
+        out: list[dict[str, Any]] = []
+        for doc_id in candidates:
+            doc = await self.get(doc_id)
+            if doc is None:
+                continue
+            if category and doc["category"] != category:
+                continue
+            if tag and tag not in doc["tags"]:
+                continue
+            out.append(doc)
+            if len(out) >= limit:
+                break
+        return out
+
+    async def bump_hits(self, doc_id: str) -> None:
+        await self.db.execute("UPDATE kb_docs SET hits=hits+1 WHERE id=?", (doc_id,))
+
+    async def read_body(self, doc_id: str) -> str:
+        row = await self.db.fetchone("SELECT body_path FROM kb_docs WHERE id=?", (doc_id,))
+        if row is None:
+            raise FileNotFoundError(f"知识库文档不存在：{doc_id}")
+        path = self.db.path.parent / str(row["body_path"])
+        return path.read_text(encoding="utf-8", errors="replace")
+
+    async def delete(self, doc_id: str) -> bool:
+        row = await self.db.fetchone("SELECT id, body_path FROM kb_docs WHERE id=?", (doc_id,))
+        if row is None:
+            return False
+        await self.db.execute("DELETE FROM kb_docs WHERE id=?", (doc_id,))
+        if await self.ensure_fts():
+            await self.db.execute("DELETE FROM kb_fts WHERE doc_id=?", (doc_id,))
+        try:
+            (self.db.path.parent / str(row["body_path"])).unlink(missing_ok=True)
+        except OSError:  # noqa: BLE001 - 文件清理失败不影响删除语义
+            pass
+        return True
+
+
 class Repos:
     """仓储门面。"""
 
@@ -947,6 +1154,8 @@ class Repos:
         self.asset_index = AssetIndexRepo(db)
         # v13：跨题经验（迁移 013 新增表）
         self.lessons = LessonRepo(db)
+        # v14：知识库（迁移 014 新增表）
+        self.kb = KbRepo(db)
         # U6a：多模式审查裁决留痕（迁移 005 新增表）
         self.hitl_decisions = HitlDecisionRepo(db)
         # v10：竞赛自动化模式（迁移 010 新增表）—— 竞赛级全局黑板/能力/题目池/提交/策略状态

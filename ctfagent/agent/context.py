@@ -116,7 +116,8 @@ def reduce_history(messages: list[ChatMessage], *, policy: ContextPolicy | None 
         if message.role == "tool" and len(message.content or "") > REDUCTION_THRESHOLD:
             placeholder = (
                 f"[历史工具输出已压缩：原 {len(message.content)} 字符。"
-                f"如需该信息请重新执行工具或用 blackboard_get 取回已落黑板的事实]"
+                "如需该信息请优先用 research_recall / traffic_search / blackboard_get 回查原始证据，"
+                "避免重复执行有副作用的命令]"
             )
             replaced = message.model_copy(update={"content": placeholder, "reduced": True})
             result.append(replaced)
@@ -168,6 +169,7 @@ def compress_messages(
     summary: str | None = None,
     note: str = "",
     pins: list[str] | None = None,
+    research_summary: str | None = None,
 ) -> list[ChatMessage]:
     """激进压缩：丢最旧块 + 工具输出再截断 + 注入摘要/意图账本。
 
@@ -227,8 +229,11 @@ def compress_messages(
         header_parts.append(
             "## 已确认事实（原文保留，压缩不丢失）\n" + "\n".join(f"- {line}" for line in pins[:30])
         )
+    if research_summary:
+        header_parts.append("## 研究状态与失败路线（压缩不丢失）\n" + research_summary)
     header_parts.append(
-        "请依据以上摘要与黑板索引继续解题；不要重复已失败的命令，必要时用 blackboard_list 查看已确认事实。"
+        "请依据以上摘要与黑板索引继续解题；不要重复已失败的命令，"
+        "必要时用 research_recall / traffic_search / blackboard_list 回查原始证据。"
     )
 
     result: list[ChatMessage] = []

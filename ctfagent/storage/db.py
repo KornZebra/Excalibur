@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 #: SQL 迁移脚本目录（v2 起迁移以独立 .sql 文件形式落盘，便于评审与回滚）
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 def load_migration_sql(version: int, *, rollback: bool = False) -> str:
@@ -204,6 +204,8 @@ CREATE TABLE IF NOT EXISTS hitl_requests (
     12: load_migration_sql(12),
     # v13：跨题经验自举 —— challenge_lessons（纯增表）
     13: load_migration_sql(13),
+    # v14：知识库 —— kb_docs（外源 writeup 参考库，纯增表）
+    14: load_migration_sql(14),
 }
 
 #: 各版本的回滚脚本（供 ctfagent.storage.migrate down 使用）
@@ -220,6 +222,7 @@ ROLLBACK_MIGRATIONS: dict[int, str] = {
     11: load_migration_sql(11, rollback=True),
     12: load_migration_sql(12, rollback=True),
     13: load_migration_sql(13, rollback=True),
+    14: load_migration_sql(14, rollback=True),
 }
 
 

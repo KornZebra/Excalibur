@@ -3,6 +3,55 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 所有机制类改动均带独立开关，关闭即退回旧行为，升级不需要改配置。
 
+## [1.4.0] - 2026-12-29
+
+### 新增 · 知识库（KB）：外源 writeup 沉淀与自动检索
+
+- 存储层新增 `kb_docs` 表（迁移 v14）与 `KbRepo`：FTS5 trigram 全文检索（LIKE 兜底）、
+  分类/标签过滤、SHA256 去重、正文落盘 `data/kb/<id>.md`、命中计数。
+- 解析导入（`ctfagent/kb/ingest.py`）：30+ 技术标签词典自动打标、分类推断（显式标记 > 标签投票）、
+  摘要卡抽取；**检索摘要与工具读取一律抹除 flag**（保留 `<FLAG-REDACTED>` 前缀），防止他题泄题。
+- Agent 工具新增 `kb_search` / `kb_read`（分页续读）；研究账本 continuation 提示在多轮无进展时
+  引导检索知识库，命中思路以 `reference` 类型记入账本（完成门仍只认工具证据）。
+- API：`POST /api/kb/import`、`POST /api/kb/from-session/{id}`（会话 WP 一键沉淀）、
+  `GET /api/kb`、`GET /api/kb/search`、`GET /api/kb/{id}/raw`（人工查看不脱敏）、`DELETE /api/kb/{id}`。
+- 前端新增顶栏「知识库」视图：文件/粘贴导入、检索（关键词 + 分类过滤）、文档卡（标签/来源/命中）、原文查看、删除二次确认；
+  会话 WP 面板一键导入按钮。
+
+### 新增 · 模型健康池与补全预算钳制
+
+- `ctfagent/models/health.py`：通道健康池——限流指数冷却（30s 起步、翻倍、封顶 300s，成功复位）、
+  瞬时错误短冷却；请求 token 估算（中文 ≈3 字符/token）→ 冷却让位 → 上下文窗口筛选（预留 2048 补全余量）→
+  同优先级 spread 轮询（`ai.spread_channels`，默认关闭保持配置顺序优先级）。
+- 补全预算钳制：`max_tokens = min(通道补全上限, 窗口余量)`，防止上下文溢出导致的 API 报错。
+- 新增 `GET /api/models/health`：通道快照（冷却状态、窗口占用、累计用量）。
+
+### 新增 · 可编程自定义工具
+
+- `runner: python | bash | http` 三类自定义工具：脚本写入工作区 `.custom_tools/`，
+  参数经环境变量 `CTFA_ARG_<NAME>` 注入；http runner 复用 `observe_http` 逐跳留痕与范围校验；
+  统一走工具治理链路（超时 / HITL 审查 / 执行记录）。
+
+### 新增 · 旁路提问（/btw）→ 1.4.0 已移除
+
+- 1.3.x 曾提供 `/btw` 旁路快问快答（不进会话历史、不打断主研究）；按用户决策在 1.4.0 移除
+  （后端端点与前端入口均已删除）。
+
+### 增强 · 黑板作用域一致性
+
+- 修复「会话绑定题目后黑板看起来被清空」：`set_challenge` 绑定变更时自动把会话作用域黑板
+  同步进题目作用域（同 key 较新者胜、会话侧保留），覆盖升级/运行中自动归题/flag 归题等全部绑定入口，
+  幂等可重复执行；附带存量数据修复脚本与回归测试。
+
+### 移除 · 竞赛指挥台前端
+
+- 按用户决策移除顶栏「竞赛」模块前端（导航入口、指挥台视图与样式）；竞赛引擎与 API 层保留。
+
+### 测试
+
+- 新增 `test_kb.py`（9 项）、`test_model_health.py`（10 项）、`test_custom_scripts.py`（10 项）、
+  黑板绑定同步回归（2 项）等；全量约 380 项通过。
+
 ## [1.3.0] - 2026-12-26
 
 ### 新增 · 会话 WP 一键导出（Markdown / Word）

@@ -46,6 +46,13 @@ from .context import (
 from .finalizer import Finalizer
 from .hitl import HITLManager, rejected_outcome
 from .prompts import build_system_prompt
+from .research_state import (
+    RESEARCH_PROTOCOL,
+    ResearchConfig,
+    ResearchController,
+    ResearchMemory,
+    build_research_tools,
+)
 from .summarizer import IntentLedger, summarize_history
 
 logger = logging.getLogger(__name__)
@@ -324,8 +331,38 @@ class AgentRunner:
             else []
         )
         tools = self._select_tools(tool_names)
+        # 宿主持有的长时研究闭环：仅在默认工具集的主代理路径启用（显式 tool_names 白名单
+        # 属于内部/测试调用，不注入研究工具，避免改变其工具平面）。
+        research: ResearchController | None = None
+        if agent_cfg.research_enabled and not is_sub_agent and tool_names is None:
+            research_cfg = ResearchConfig(
+                enabled=True,
+                max_requests=int(agent_cfg.research_max_requests),
+                deadline_seconds=float(agent_cfg.research_deadline_seconds),
+                max_idle_stops=int(agent_cfg.research_max_idle_stops),
+            )
+            try:
+                research = ResearchController(
+                    memory=ResearchMemory(run_workspace / ".research", research_cfg),
+                    config=research_cfg,
+                    objective=user_message[:3000],
+                )
+                research_tools = build_research_tools(research)
+                self.registry.register_many(research_tools)
+                tools = [*tools, *research_tools]
+                # 知识库参考可用性（P2）：kb 工具在 builtin 注册表内时启用续研引导
+                research.kb_available = any(t.name == "kb_search" for t in tools)
+            except Exception:  # noqa: BLE001 - 研究记忆损坏时不静默重跑，只记录告警并退回旧路径
+                logger.warning("研究记忆初始化失败，本轮退回旧循环", exc_info=True)
+                research = None
         schemas = [t.openai_schema() for t in tools]
         allowed_names = {t.name for t in tools}
+
+        extra_text = ("【本轮唯一子目标（来自父代理交接包）】\n" + user_message) if is_sub_agent else ""
+        if research is not None:
+            extra_text = (extra_text + "\n" + RESEARCH_PROTOCOL).strip()
+        if research is not None:
+            extra_text += "\n" + research.memory.context_summary()
 
         prompt = build_system_prompt(
             config=self.config,
@@ -337,7 +374,7 @@ class AgentRunner:
             blackboard_index=blackboard_index,
             tool_index=self._render_tool_index(tools),
             is_sub_agent=is_sub_agent,
-            extra=("【本轮唯一子目标（来自父代理交接包）】\n" + user_message) if is_sub_agent else "",
+            extra=extra_text,
             # v2：渲染式状态块（None/"" 时提示词与 v1 完全一致）
             state_block=state_block or "",
             # 引导：仅主代理运行且启用 steering 时告知模型"用户可能在任务中追加指令"
@@ -402,7 +439,7 @@ class AgentRunner:
             user_message=user_message,
             emit=emit,
             cancel_event=cancel_event,
-            services=dict(services or {}),
+            services={**(services or {}), **({"research": research} if research else {})},
         )
 
         result = RunResult(run_id=run_id, conversation_id=conversation_id, agent_id=agent_id, trace_path=None)
@@ -440,6 +477,23 @@ class AgentRunner:
                     status = "cancelled"
                     await emit(EventType.CANCELLED, {"reason": "用户请求停止"})
                     break
+
+                # ---- 宿主研究闭环：封印后本地收口，预算耗尽即停止 ----
+                if research is not None:
+                    sealed = research.sealed_reply()
+                    if sealed is not None:
+                        status = "completed" if research.status == "completed" else "blocked"
+                        last_content = sealed
+                        break
+                    budget_err = research.on_request()
+                    if budget_err:
+                        status = "exhausted"
+                        error = budget_err
+                        await emit(
+                            "progress",
+                            {"stage": "research_budget", "message": budget_err, "iteration": iteration},
+                        )
+                        break
 
                 # ---- v12 预算降档：explore → settle → hard_stop ----
                 # 命中步数/软墙钟不结束运行，而是收窄工具集并进入结算；只有硬上限才停。
@@ -555,6 +609,7 @@ class AgentRunner:
                         interrupt_event=interrupt_event,
                         cancel_event=cancel_event,
                         pins_provider=lambda: self._ledger_pins(challenge_id),
+                        research=research,
                     )
                 except _RoundInterrupted:
                     # 用户中断当前轮：安全点（主循环顶部）会取出引导队列注入，续跑下一轮
@@ -654,6 +709,41 @@ class AgentRunner:
                             {"ts": time.time(), "iteration": iteration, "type": "truncated_continue"}
                         )
                         continue
+                    if research is not None:
+                        sealed = research.sealed_reply()
+                        if sealed is not None:
+                            status = "completed" if research.status == "completed" else "blocked"
+                            last_content = sealed
+                            break
+                        hint, stall_reason = research.continuation()
+                        if stall_reason:
+                            status = "stalled"
+                            error = research.summary
+                            await emit(
+                                "progress",
+                                {
+                                    "stage": "research_stalled",
+                                    "message": research.summary,
+                                    "iteration": iteration,
+                                },
+                            )
+                            break
+                        if hint:
+                            await emit(
+                                "progress",
+                                {
+                                    "stage": "research_continue",
+                                    "message": "阶段检查未通过证据门槛，宿主注入续研指令",
+                                    "iteration": iteration,
+                                },
+                            )
+                            continuation = ChatMessage.user(hint)
+                            messages.append(continuation)
+                            await self._save_message(conversation_id, continuation, emit)
+                            trace.append(
+                                {"ts": time.time(), "iteration": iteration, "type": "research_continue"}
+                            )
+                            continue
                     decision = self.finalizer.check(
                         response=response,
                         iterations=iteration,
@@ -742,6 +832,7 @@ class AgentRunner:
                     messages.append(tool_message)
                     answered_ids.add(tool_call.id)
                     await self._save_message(conversation_id, tool_message, emit)
+                    await self._observe_research_tool(ctx, tool_call, content, is_error)
                     trace.append(
                         {
                             "ts": time.time(),
@@ -816,7 +907,10 @@ class AgentRunner:
         flags = await self.repos.flags.list(conversation_id=conversation_id, limit=50)
         result.flags = [f["value"] for f in flags]
         result.todos = list(ctx.services.get("todos") or [])
-        result.content = (last_content or "").strip() or self._fallback_content(status, counters, flags)
+        if status == "stalled" and error:
+            result.content = f"【研究停滞】{error}\n\n" + (last_content or "")[:2000]
+        else:
+            result.content = (last_content or "").strip() or self._fallback_content(status, counters, flags)
 
         trace_path = await self._write_trace(run_id, conversation_id, agent_id, trace, result)
         result.trace_path = trace_path
@@ -1013,6 +1107,7 @@ class AgentRunner:
         interrupt_event: asyncio.Event | None = None,
         cancel_event: asyncio.Event | None = None,
         pins_provider: Any = None,
+        research: ResearchController | None = None,
     ) -> tuple[ModelResponse, list[ChatMessage]]:
         """调模型；上下文超限时压缩历史后重试。"""
         compressions = int(counters.get("compressions", 0))
@@ -1028,6 +1123,8 @@ class AgentRunner:
                     summary=summary,
                     note=f"（第 {compressions} 次预压缩，原估算 {context_stats(messages)['estimatedTokens']} tokens）",
                     pins=await self._pins(pins_provider),
+                    # 压缩会丢弃旧轮原始证据；把研究状态与失败路线注入压缩头
+                    research_summary=research.memory.context_summary() if research else None,
                 )
                 await emit(
                     "progress",
@@ -1191,6 +1288,7 @@ class AgentRunner:
             if answered_ids is not None:
                 answered_ids.add(call.id)
             await self._save_message(conversation_id, tool_message, emit)
+            await self._observe_research_tool(ctx, call, content, is_error)
             trace.append(
                 {
                     "ts": time.time(),
@@ -1203,6 +1301,22 @@ class AgentRunner:
                     "content": content[:2000],
                 }
             )
+
+    @staticmethod
+    async def _observe_research_tool(
+        ctx: ToolContext, call: ToolCall, content: str, is_error: bool
+    ) -> None:
+        """宿主为每次工具结果落盘脱敏证据并计数（研究账本工具自身不入证）。"""
+        research = ctx.service("research")
+        if research is None or call.name.startswith("research_"):
+            return
+        try:
+            ev_id = research.memory.observe_tool(
+                call.name, call.arguments, content, is_error=is_error
+            )
+            research.on_observation(ev_id)
+        except Exception:  # noqa: BLE001 - 证据落盘失败不阻断解题主链
+            logger.warning("研究证据落盘失败：%s", call.name, exc_info=True)
 
     async def _append_missing_tool_results(
         self,

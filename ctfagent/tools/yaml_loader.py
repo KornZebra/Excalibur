@@ -93,13 +93,25 @@ class ToolRecipe:
     #: 覆盖全局 ``agent.tool_timeout_seconds`` 的硬超时（长耗时工具如 gdb/volatility 可调大）
     timeout_seconds: int | None = None
     path: Path | None = None
+    #: 可编程自定义工具：command（默认命令模板）| python | bash | http
+    runner: str = "command"
+    #: python/bash 运行器的内联脚本正文（隔离写入工作区后执行）
+    script: str = ""
+    #: http 运行器的请求定义（url / method / headers / body / follow_redirects）
+    http: dict[str, Any] = field(default_factory=dict)
 
     # -- 校验/转换 --------------------------------------------------------
     def validate(self) -> None:
         if not self.name:
             raise RecipeError(f"{self.path}: 缺少 name")
-        if not self.command:
+        if self.runner not in {"command", "python", "bash", "http"}:
+            raise RecipeError(f"{self.path}: 不支持的 runner：{self.runner}")
+        if self.runner == "command" and not self.command:
             raise RecipeError(f"{self.path}: 缺少 command")
+        if self.runner in {"python", "bash"} and not self.script.strip():
+            raise RecipeError(f"{self.path}: runner={self.runner} 需要 script 正文")
+        if self.runner == "http" and not str(self.http.get("url") or "").strip():
+            raise RecipeError(f"{self.path}: runner=http 需要 http.url")
         seen_positions: set[int] = set()
         for param in self.parameters:
             if not param.name:
@@ -176,6 +188,9 @@ def parse_recipe(data: dict[str, Any], *, path: Path | None = None) -> ToolRecip
         notes=str(data.get("notes", "")).strip(),
         timeout_seconds=int(data["timeout_seconds"]) if data.get("timeout_seconds") is not None else None,
         path=path,
+        runner=str(data.get("runner", "command")).strip() or "command",
+        script=str(data.get("script") or ""),
+        http=dict(data.get("http") or {}) if isinstance(data.get("http"), dict) else {},
     )
     recipe.validate()
     return recipe
@@ -192,6 +207,8 @@ def load_recipe_file(path: Path) -> ToolRecipe:
 # ---------------------------------------------------------------------------
 def check_availability(recipe: ToolRecipe, *, project_root: Path) -> tuple[bool, str]:
     """检测配方命令是否可用；返回 ``(available, reason)``。"""
+    if recipe.runner != "command":
+        return True, ""
     command = recipe.command
     if not command:
         return False, "配方未指定 command"

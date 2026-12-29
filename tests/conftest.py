@@ -62,6 +62,7 @@ class FakeModel:
         *,
         on_delta: Any = None,
         on_reasoning: Any = None,
+        max_tokens: int | None = None,
     ) -> ModelResponse:
         self.requests.append([m.to_openai() for m in messages])
         self.calls += 1
@@ -100,7 +101,13 @@ async def build_runtime(tmp_path: Path, model: FakeModel) -> Runtime:
             # 鉴权本身由 tests/test_auth.py 单独覆盖（在测试里显式启用）。
             "auth": config.auth.model_copy(update={"enabled": False}),
             "agent": config.agent.model_copy(
-                update={"finalizer_enabled": False, "max_iterations": 50, "max_history_messages": 120}
+                update={
+                    "finalizer_enabled": False,
+                    # 既有测试聚焦原有循环/引导链路；研究闭环由 test_research_state.py 显式开启验证
+                    "research_enabled": False,
+                    "max_iterations": 50,
+                    "max_history_messages": 120,
+                }
             ),
             "hitl": config.hitl.model_copy(update={"enabled": False}),
             "multi_agent": config.multi_agent.model_copy(update={"enabled": True}),

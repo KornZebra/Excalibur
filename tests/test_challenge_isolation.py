@@ -185,3 +185,59 @@ def test_blackboard_tool_writes_into_challenge_scope(tmp_path: Path) -> None:
         assert got.is_error is False and "堆布局确认" in got.content
 
     _run(tmp_path, body)
+
+
+# ---------------------------------------------------------------------------
+# 绑定动作同步黑板（回归：绑定后黑板「看起来被清空」）
+# ---------------------------------------------------------------------------
+def test_set_challenge_syncs_conversation_facts_into_challenge(tmp_path: Path) -> None:
+    """会话先解题后绑定题目（运行中自动归题 / flag 归题）：
+    绑定动作必须把会话作用域的黑板同步进题目作用域，否则前端按题目作用域查询会看到空黑板。"""
+
+    async def body(repos: Repos, db: Database) -> None:
+        await repos.conversations.create(conversation_id="conv_run", title="先解题后归题")
+        conv_scope = fact_scope(None, "conv_run")
+        await repos.facts.upsert(conv_scope, "recon.port", summary="目标 8443 是 HTTPS")
+        await repos.facts.upsert(conv_scope, "crypto.hint", summary="RSA 低指数")
+        await repos.facts.upsert(fact_scope("chal_b2c", "conv_run"), "recon.port", summary="题目侧已有更新")
+
+        await repos.conversations.set_challenge("conv_run", "chal_b2c")
+
+        chal = fact_scope("chal_b2c", "conv_run")
+        keys = {f["key"]: f["summary"] for f in await repos.facts.list(chal)}
+        assert keys["crypto.hint"] == "RSA 低指数"       # 会话侧结论已同步
+        assert keys["recon.port"] == "题目侧已有更新"     # 冲突时较新者胜出
+        # 会话作用域保留（解绑/删题后历史结论仍可回查）
+        assert len(await repos.facts.list(conv_scope)) == 2
+        # 同步行的 challenge_id 已登记
+        row = await db.fetchone(
+            "SELECT COUNT(*) AS n FROM facts WHERE scope=? AND challenge_id='chal_b2c'", (chal,)
+        )
+        assert int(row["n"]) == 2
+
+    _run(tmp_path, body)
+
+
+def test_set_challenge_sync_is_idempotent(tmp_path: Path) -> None:
+    """重复绑定 / 幂等绑定不得产生重复或覆盖较新的题目侧数据。"""
+
+    async def body(repos: Repos, db: Database) -> None:
+        await repos.conversations.create(conversation_id="conv_run", title="幂等绑定")
+        conv_scope = fact_scope(None, "conv_run")
+        await repos.facts.upsert(conv_scope, "web.param", summary="idor 参数 user_id")
+        await repos.conversations.set_challenge("conv_run", "chal_x")
+        await repos.conversations.set_challenge("conv_run", "chal_x")  # 幂等重复绑定
+        # 题目侧随后被 Agent 更新为更值
+        chal = fact_scope("chal_x", "conv_run")
+        await repos.facts.upsert(chal, "web.param", summary="确认越权读取他人订单")
+        # 再次触发同步（换会话角度不必要；直接再同步一次验证较新者胜）
+        await repos.conversations.set_challenge("conv_run", "chal_y")
+        await repos.conversations.set_challenge("conv_run", "chal_x")
+        await repos.conversations.set_challenge("conv_run", "chal_x")
+
+        keys = {f["key"]: f["summary"] for f in await repos.facts.list(chal)}
+        assert keys["web.param"] == "确认越权读取他人订单"
+        row = await db.fetchone("SELECT COUNT(*) AS n FROM facts WHERE scope=?", (chal,))
+        assert int(row["n"]) == 1  # 无重复
+
+    _run(tmp_path, body)
