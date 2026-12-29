@@ -11,13 +11,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..agent.hitl import HITLDecision
-from ..scope import fact_scope
 from ..conversations_admin import (
     MAX_BATCH,
     DeleteConflict,
     batch_delete_conversations,
     cascade_delete_conversation,
 )
+from ..scope import fact_scope
 from .routes_agent import get_runtime
 
 logger = logging.getLogger(__name__)
@@ -220,14 +220,13 @@ async def _resolve_fact_scope(
 ) -> str:
     """把 API 的 ``conversation_id`` 解析成黑板作用域。
 
-    前端仍按会话查询（零改动）：会话若已绑定题目，黑板实际归属题目作用域
-    （同一题目的多个会话共享一个黑板）。
+    会话隔离（2026-12-29 修订）：只传 ``conversation_id`` 时一律返回**会话作用域**
+    （不同会话互不可见，即使绑定题目/同项目）；显式传 ``challenge_id`` 仍返回题目
+    作用域，供题目维度聚合视图（控制台/统计）使用。
     """
     if challenge_id:
         return fact_scope(challenge_id, conversation_id)
-    conversation = await runtime.repos.conversations.get(conversation_id)
-    bound = (conversation or {}).get("challengeId")
-    return fact_scope(bound, conversation_id)
+    return fact_scope(None, conversation_id)
 
 
 @router.get("/api/facts", summary="列出/检索黑板事实")

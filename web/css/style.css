@@ -1221,6 +1221,11 @@ select:focus, .search:focus, .modal-input:focus, textarea:focus {
   border-bottom: 1px solid var(--border);
   background: var(--cyan-soft);
 }
+/* 任务进度栏折叠：可点击切换（timeline.js 注册 progress-toggle） */
+.progress-line.progress-toggle { cursor: pointer; user-select: none; }
+/* WP 重新生成弹层（WP 栏目内嵌） */
+#wp-regen-box { margin-top: 8px; }
+#wp-regen-extra { width: 100%; box-sizing: border-box; resize: vertical; }
 
 /* 时间线 */
 .timeline {

@@ -101,6 +101,9 @@ class OpenAICompatibleClient(ModelClient):
         self._stream_options_supported = True
         # thinking 模式回传适配：None=自动探测（首次命中 400 后翻转并记住）
         self._echo_reasoning: bool | None = channel.echo_reasoning
+        # 端点可接受的最大补全预算：部分端点对 max_tokens 超限返回 400，
+        # 命中后折半记忆（通道级持久），避免每次调用都撞上限
+        self._max_tokens_cap: int | None = None
 
     # ------------------------------------------------------------------
     def _build_kwargs(
@@ -111,6 +114,9 @@ class OpenAICompatibleClient(ModelClient):
         max_tokens_override: int | None = None,
     ) -> dict[str, Any]:
         chan = self.channel
+        budget = int(max_tokens_override or chan.max_completion_tokens)
+        if self._max_tokens_cap:
+            budget = min(budget, self._max_tokens_cap)
         kwargs: dict[str, Any] = {
             "model": chan.model,
             # 最后一道闸门：历史消息可能来自工具结果或磁盘文件名，含无法编码为
@@ -119,7 +125,7 @@ class OpenAICompatibleClient(ModelClient):
             "messages": clean_value(
                 [m.to_openai(echo_reasoning=bool(self._echo_reasoning)) for m in messages]
             ),
-            "max_tokens": int(max_tokens_override or chan.max_completion_tokens),
+            "max_tokens": budget,
             "stream": True,
         }
         if self._stream_options_supported:
@@ -146,8 +152,9 @@ class OpenAICompatibleClient(ModelClient):
     ) -> ModelResponse:
         kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
         # 端点能力降级重试：thinking 模式要求回传 reasoning_content（400）→
-        # 自动开启 echo_reasoning；stream_options 不支持 → 去掉。各至多一次。
-        for _attempt in range(3):
+        # 自动开启 echo_reasoning；stream_options 不支持 → 去掉；
+        # max_tokens 超限 400 → 折半记忆。各至多一次。
+        for _attempt in range(4):
             try:
                 return await self._chat_stream(kwargs, messages, on_delta, on_reasoning)
             except Exception as exc:  # noqa: BLE001 - 需要按错误类型降级重试
@@ -173,6 +180,21 @@ class OpenAICompatibleClient(ModelClient):
                     self._stream_options_supported = False
                     kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
                     continue
+                # 端点拒绝当前补全预算（max_tokens 超限 400）：折半并记忆
+                current_budget = int(kwargs.get("max_tokens") or 0)
+                if (
+                    "max_tokens" in text
+                    and current_budget > 4096
+                    and ("400" in text or "invalid" in text or "exceed" in text or "maximum" in text or "too large" in text)
+                ):
+                    new_cap = max(4096, current_budget // 2)
+                    logger.warning(
+                        "通道 %s 拒绝补全预算 max_tokens=%d（%s），折半至 %d 重试",
+                        self.channel.name, current_budget, str(exc)[:120], new_cap,
+                    )
+                    self._max_tokens_cap = new_cap
+                    kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
+                    continue
                 raise
         raise RuntimeError("unreachable: chat retry loop exhausted")  # pragma: no cover
 
@@ -190,6 +212,10 @@ class OpenAICompatibleClient(ModelClient):
         finish_reason = ""
         content_len = 0
         last_repeat_check = 0
+        # 思考流同样占用生成长度预算：thinking 模型的循环思考会把 max_tokens
+        # 静默烧光（finish_reason=length 且无 tool_calls），与正文流同规则提前止损
+        reasoning_len = 0
+        last_reasoning_check = 0
 
         stream = await self._client.chat.completions.create(**kwargs)
         try:
@@ -220,8 +246,20 @@ class OpenAICompatibleClient(ModelClient):
                     # 上游可能返回孤立代理字符（JSON \udXXX 转义），清洗后再累计/外发
                     text = clean_text(str(reasoning_piece))
                     reasoning_parts.append(text)
+                    reasoning_len += len(text)
                     if on_reasoning:
                         await _maybe_await(on_reasoning(text))
+                    # 思考流退化重复早期中止（与正文流同阈值，误伤率同等保守）
+                    if reasoning_len - last_reasoning_check >= REPEAT_CHECK_INTERVAL:
+                        last_reasoning_check = reasoning_len
+                        if _looks_degenerate("".join(reasoning_parts)):
+                            logger.warning(
+                                "通道 %s 检测到思考流退化重复，提前中止本次生成（已思考 %d 字符）",
+                                self.channel.name,
+                                reasoning_len,
+                            )
+                            finish_reason = "degenerate_repetition"
+                            break
 
                 # -- 正文增量 ------------------------------------------------
                 piece = getattr(delta, "content", None)
@@ -291,7 +329,12 @@ class OpenAICompatibleClient(ModelClient):
             usage=usage,
             finish_reason=finish_reason,
             model=self.channel.model,
-            raw={"message_count": len(messages), "tool_call_count": len(tool_calls)},
+            raw={
+                "message_count": len(messages),
+                "tool_call_count": len(tool_calls),
+                # 截断治理与错误诊断用：本次调用实际生效的补全预算
+                "max_tokens": kwargs.get("max_tokens"),
+            },
         )
 
     async def describe_image(self, image_b64: str, mime: str, prompt: str) -> str:

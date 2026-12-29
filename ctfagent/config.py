@@ -750,18 +750,15 @@ class AppConfig(BaseModel):
         return path
 
     def run_workspace(self, challenge_id: str | None, conversation_id: str) -> Path:
-        """运行期工作区（U17 会话隔离）。
+        """运行期工作区（U17 会话隔离 · 2026-12-29 修订）。
 
-        - 绑定题目：``workspace/challenge/<challenge_id>``（题目隔离区，跨会话共享同一题）；
-        - 未绑定题目（普通对话上传附件解题）：``workspace/conversations/<cid>/work`` ——
-          **会话私有**。
-
-        旧逻辑把所有未绑定会话统一指向 ``workspace/challenge/_default``，该目录会积累
-        其它题目的附件、解题脚本与 writeup（内含已解出的 flag）。新会话按提示词探索
-        「自己的工作区」时读到的是旧题数据，于是直接给出旧题答案（串题）。
+        **一律会话私有** ``workspace/conversations/<cid>/work``——即使会话绑定了题目。
+        此前绑定题目的会话共享 ``workspace/challenge/<id>``：不同会话（甚至被归属推断
+        误绑的无关会话）互相读写同一目录，附件/脚本/writeup 全部串题。现在不同会话
+        不管是否同题目、是否同项目，工作区完全独立；子代理继承父会话目录由调用方
+        （agent.loop 的 workspace_owner）保证。题目工作区（challenge_workspace）仍保留，
+        供题目导入/升级迁移与控制台派发使用。
         """
-        if (challenge_id or "").strip():
-            return self.challenge_workspace(challenge_id)
         cid = (conversation_id or "_anon").strip() or "_anon"
         cid = re.sub(r"[^A-Za-z0-9_.\-]", "_", cid)  # 防目录穿越
         path = self.workspace_root / "conversations" / cid / "work"

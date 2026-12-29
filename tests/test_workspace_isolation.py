@@ -49,10 +49,15 @@ def test_unbound_conversation_gets_private_workspace(tmp_path: Path) -> None:
     assert "_default" not in str(path)
 
 
-def test_bound_challenge_keeps_challenge_workspace(tmp_path: Path) -> None:
+def test_bound_challenge_still_conversation_workspace(tmp_path: Path) -> None:
+    """会话隔离（2026-12-29 修订）：绑定题目的会话同样使用**会话私有**工作区，
+    不同会话（即使绑定同一题目/同项目）工作区互不可见。"""
     config = _config(tmp_path)
-    path = config.run_workspace("chal_abc", "conv_new")
-    assert path == config.workspace_root / "challenge" / "chal_abc"
+    path_a = config.run_workspace("chal_abc", "conv_a")
+    path_b = config.run_workspace("chal_abc", "conv_b")
+    assert path_a == config.workspace_root / "conversations" / "conv_a" / "work"
+    assert path_b == config.workspace_root / "conversations" / "conv_b" / "work"
+    assert path_a != path_b
 
 
 def test_tool_context_workspace_matches_run_workspace(tmp_path: Path) -> None:

@@ -616,9 +616,11 @@ def register_builtins(registry: ToolRegistry, config: AppConfig | None = None) -
             short_description="汇总黑板+执行记录+flag 生成 writeup（Markdown，可落盘）",
             description=(
                 "解题结束时调用：生成结构化 writeup（题目信息/解题思路/关键步骤/"
-                "已排除路径/关键命令与输出/flag/复盘），并写入题目工作区 writeup.md。"
+                "已排除路径/关键命令与输出/flag/复盘），并写入本会话私有工作区 writeup.md。"
                 "只收录结论性黑板事实与成功的关键命令；失败路径、计划、内部调用"
                 "会自动归入「已排除路径」或剔除，保证 WP 是可读的复现文档而非过程日志。"
+                "WP 规范：关键步骤每一步要有详细的分析过程（假设→依据→操作→观察→结论）；"
+                "生成后请在正文中补充完整可运行的 exp 脚本小节（单文件、可直接保存运行）。"
             ),
             parameters=_schema(
                 {

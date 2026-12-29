@@ -60,7 +60,10 @@
     autoTop: -1,          // 最近一次由程序写入的 scrollTop（用于区分用户滚动）
     ro: null,             // ResizeObserver：内容/容器尺寸变化时重新贴底
     hitl: null,           // 当前审批弹窗
-    runActive: false
+    runActive: false,
+    // ---- 任务进度栏 ----
+    progressText: '',     // 最近一次完整进度文本（折叠/展开切换用）
+    progressCollapsed: false
   };
 
   /* ----------------------- 轮次导航轨（DSH TurnNavigator 移植） ------------
@@ -1300,8 +1303,10 @@
     if (stage) bits.push(stage);
     if (message) bits.push(message);
     var text = bits.join(' · ');
-    if (refs.progressEl.textContent !== text || refs.progressEl.hasAttribute('hidden')) {
-      refs.progressEl.textContent = text;
+    view.progressText = text;
+    var shown = view.progressCollapsed ? '▸ 任务进度（已折叠，点击展开）' : text;
+    if (refs.progressEl.textContent !== shown || refs.progressEl.hasAttribute('hidden')) {
+      refs.progressEl.textContent = shown;
       refs.progressEl.removeAttribute('hidden');
       scheduleFollow();
     }
@@ -1818,6 +1823,20 @@
     view.inner = refs.inner || null;
     resetView(); // 清空上一次的节点索引与流式缓冲
     view.pinned = true;
+    // 任务进度栏折叠开关：点击在完整文本与折叠占位间切换（切换会话后恢复时仍可折叠）
+    if (refs.progressEl) {
+      refs.progressEl.classList.add('progress-toggle');
+      refs.progressEl.title = '点击折叠 / 展开任务进度';
+      refs.progressEl.addEventListener('click', function () {
+        view.progressCollapsed = !view.progressCollapsed;
+        if (view.progressCollapsed) {
+          refs.progressEl.textContent = '▸ 任务进度（已折叠，点击展开）';
+        } else {
+          refs.progressEl.textContent = view.progressText || refs.progressEl.textContent;
+        }
+        scheduleFollow();
+      });
+    }
     if (refs.timeline) {
       refs.timeline.addEventListener('scroll', onScroll, { passive: true });
       refs.timeline.addEventListener('wheel', onWheel, { passive: true });

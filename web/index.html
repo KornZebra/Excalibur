@@ -347,7 +347,17 @@
         <div class="wp-actions">
           <button type="button" class="btn primary wp-btn" id="wp-download-md" disabled>下载 Markdown (.md)</button>
           <button type="button" class="btn wp-btn" id="wp-download-docx" disabled>下载 Word (.docx)</button>
+          <button type="button" class="btn wp-btn" id="wp-regen" disabled title="基于会话黑板与执行记录重新生成 WP（可选填额外要求）">重新生成</button>
           <button type="button" class="btn wp-btn" id="wp-import-kb" disabled>导入知识库</button>
+        </div>
+        <div id="wp-regen-box" class="wp-card" hidden>
+          <label class="export-field" for="wp-regen-extra">额外要求（可选，留空则按默认规范重新生成）</label>
+          <textarea class="search" id="wp-regen-extra" rows="4" spellcheck="false"
+            placeholder="例：补充内网横向的尝试细节；exp 改用 pwntools；突出权限提升链…"></textarea>
+          <div class="wp-actions">
+            <button type="button" class="btn primary wp-btn" id="wp-regen-submit">开始重新生成</button>
+            <button type="button" class="btn wp-btn" id="wp-regen-cancel">取消</button>
+          </div>
         </div>
         <p class="wp-hint">WP 由会话中生成的 writeup.md 提供，支持 Markdown 与 Word 两种格式直接下载；导入知识库后可在同类题型卡壳时供 Agent 自动检索参考。</p>
       </div>

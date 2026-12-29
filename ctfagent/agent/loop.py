@@ -27,7 +27,6 @@ from ..events import EventType
 from ..models.resilience import ContextOverflowError, ModelClient
 from ..models.types import ChatMessage, ModelResponse, ToolCall, ToolOutcome, Usage
 from ..scope import fact_scope
-from ..storage.attribution import infer_conversation_challenge
 from ..storage.repos import Repos, new_id
 from ..tools.context import ToolContext
 from ..tools.execution_service import ExecutionService
@@ -72,6 +71,24 @@ MAX_COMPRESSIONS = 4
 #: 视为"输出被截断"的 finish_reason（length=达到 max_completion_tokens；
 #: degenerate_repetition=模型陷入重复叙述被流式层提前中止）
 TRUNCATION_FINISH_REASONS = frozenset({"length", "degenerate_repetition"})
+
+
+def dedupe_tools_by_name(tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    """按工具名去重（保留首个）。
+
+    注册表是进程级长寿对象：研究工具每轮重新注册（同名新定义），若组装时
+    「可见工具 + 新研究工具」直接拼接，schemas 数组会出现同名工具两次——
+    OpenAI/DeepSeek 容忍重复，但 Kimi 等严格网关会 503（11152 tool name
+    invalid or duplicated）。组装点统一过该去重闸门。
+    """
+    seen: set[str] = set()
+    out: list[ToolDefinition] = []
+    for tool in tools:
+        if tool.name in seen:
+            continue
+        seen.add(tool.name)
+        out.append(tool)
+    return out
 #: 截断后最多自动续跑次数（每次续跑都要再烧一次完整生成长度，必须设上限）
 MAX_TRUNCATION_CONTINUES = 2
 #: 截断响应落库/进历史的保留长度（垃圾重复块整段回灌会持续污染后续上下文）
@@ -86,7 +103,8 @@ BLACKBOARD_REMINDER_MAX = 2
 TRUNCATION_CONTINUE_PROMPT = """你的上一条回复达到最大生成长度被强制截断，且没有发出任何工具调用——这通常意味着陷入了重复叙述。
 请立刻纠正：
 1. 直接发起工具调用推进任务（工具调用不需要先写在正文里）；
-2. 正文只写必要的简短分析，不要复述已确认的内容，不要重复之前的计划。"""
+2. 正文只写必要的简短分析，不要复述已确认的内容，不要重复之前的计划；
+3. 思考/推理内容同样占用生成长度预算：请大幅压缩思考，想到即可立即行动。"""
 
 #: v12 结算阶段注入（工具已收缩为账本+只读）
 SETTLEMENT_NOTICE = """【结算阶段】本轮预算已用尽（已走 {steps} 步，上限 {total} 步）。
@@ -277,20 +295,12 @@ class AgentRunner:
                 hitl_reviewer=hitl_reviewer,
             )
         conversation_id = conversation["id"]
-        # 会话常先于选题创建（get_or_create 不更新已有行的 challenge_id），把绑定补写回库；
-        # 未显式传题面时，按会话标题/首条用户消息保守推断，避免新捕获的 FLAG 再次失去题目归属。
+        # 会话常先于选题创建（get_or_create 不更新已有行的 challenge_id），把绑定补写回库。
+        # 注意：只接受**显式传入**的 challenge_id（控制台/引擎派发）；不再按标题/首条消息
+        # 推断自动绑定——归属推断按子串匹配题名，曾把 supersql 会话误绑到 ClearLedger，
+        # 导致黑板与 WP 串题。推断现在只用于 flag 归属统计（见 flags.py / attribution.py）。
         if challenge_id and conversation.get("challengeId") != challenge_id:
             await self.repos.conversations.set_challenge(conversation_id, challenge_id)
-        elif not challenge_id:
-            try:
-                inferred = await infer_conversation_challenge(self.repos, conversation)
-            except Exception:  # noqa: BLE001 - 推断失败按无题目继续
-                logger.debug("会话题目推断失败：%s", conversation_id, exc_info=True)
-                inferred = None
-            if inferred:
-                challenge_id = inferred
-                await self.repos.conversations.set_challenge(conversation_id, inferred)
-                conversation = await self.repos.conversations.get(conversation_id) or conversation
         challenge = await self.repos.challenges.get(challenge_id) if challenge_id else None
 
         # U17 会话隔离：未绑定题目的会话使用**会话私有**工作区，不再共享 _default。
@@ -320,8 +330,9 @@ class AgentRunner:
         ledger.extract_from_messages(history)
         ledger.record(user_message, source="user")
 
-        # U18：黑板按「题目」隔离——绑定题目时注入题目作用域，否则用会话作用域
-        blackboard_scope = fact_scope(challenge_id, blackboard_conversation_id or conversation_id)
+        # 会话隔离（2026-12-29 修订）：黑板一律按会话作用域注入，不再因绑定题目
+        # 切到 challenge 作用域——避免误绑会话读到其他题目的结论（WP 串题根源）。
+        blackboard_scope = fact_scope(None, blackboard_conversation_id or conversation_id)
         blackboard_index = (
             await self.repos.facts.index(
                 blackboard_scope,
@@ -349,13 +360,16 @@ class AgentRunner:
                 )
                 research_tools = build_research_tools(research)
                 self.registry.register_many(research_tools)
-                tools = [*tools, *research_tools]
+                # 注册表里可能还留着上一轮运行的同名旧定义（进程级长寿对象）：
+                # 先剔除旧定义再追加本次新定义，避免 schemas 出现重复工具名
+                stale = {t.name for t in research_tools}
+                tools = [t for t in tools if t.name not in stale] + list(research_tools)
                 # 知识库参考可用性（P2）：kb 工具在 builtin 注册表内时启用续研引导
                 research.kb_available = any(t.name == "kb_search" for t in tools)
             except Exception:  # noqa: BLE001 - 研究记忆损坏时不静默重跑，只记录告警并退回旧路径
                 logger.warning("研究记忆初始化失败，本轮退回旧循环", exc_info=True)
                 research = None
-        schemas = [t.openai_schema() for t in tools]
+        schemas = [t.openai_schema() for t in dedupe_tools_by_name(tools)]
         allowed_names = {t.name for t in tools}
 
         extra_text = ("【本轮唯一子目标（来自父代理交接包）】\n" + user_message) if is_sub_agent else ""
@@ -515,7 +529,7 @@ class AgentRunner:
                         if settlement_tool_names:
                             narrowed = self._select_tools(settlement_tool_names)
                             if narrowed:
-                                tools = narrowed
+                                tools = dedupe_tools_by_name(narrowed)
                                 schemas = [t.openai_schema() for t in tools]
                                 allowed_names = {t.name for t in tools}
                         note = SETTLEMENT_NOTICE.format(
@@ -685,8 +699,12 @@ class AgentRunner:
                         truncation_retries += 1
                         if truncation_retries > MAX_TRUNCATION_CONTINUES:
                             status = "error"
+                            budget = (response.raw or {}).get("max_tokens")
+                            budget_note = f"，本轮补全预算 max_tokens={budget}" if budget else ""
                             error = (
-                                "输出连续多次达到生成长度上限（疑似陷入重复叙述），本轮已停止。"
+                                f"输出连续 {truncation_retries} 次达到生成长度上限"
+                                f"（finish_reason={response.finish_reason or 'length'}{budget_note}，"
+                                "疑似陷入重复叙述/思考循环），本轮已停止。"
                                 "可提高通道 max_completion_tokens 后重试，或要求模型直接调用工具而非长篇叙述。"
                             )
                             await emit(EventType.ERROR, {"message": error})

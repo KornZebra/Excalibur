@@ -142,8 +142,9 @@ def test_schema_has_scope_primary_key(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 工具处理器 → 作用域（集成）
 # ---------------------------------------------------------------------------
-def test_blackboard_tool_writes_into_challenge_scope(tmp_path: Path) -> None:
-    """``blackboard_upsert`` 在绑定题目的会话里必须写进题目作用域。"""
+def test_blackboard_tool_writes_into_conversation_scope(tmp_path: Path) -> None:
+    """会话隔离（2026-12-29 修订）：``blackboard_upsert`` 一律写**会话作用域**，
+    即使会话绑定了题目——绑定错误（归属推断误绑）不得让会话读到其他题的结论。"""
 
     async def body(repos: Repos, db: Database) -> None:
         from ctfagent.config import AppConfig
@@ -160,29 +161,41 @@ def test_blackboard_tool_writes_into_challenge_scope(tmp_path: Path) -> None:
             conversation_id="conv_solver",
             challenge_id="chal_a",
         )
-        assert ctx.blackboard_scope == "challenge:chal_a"
+        assert ctx.blackboard_scope == "conversation:conv_solver"
 
         out = await blackboard_upsert({"key": "pwn.heap", "summary": "堆布局确认"}, ctx)
         assert out.is_error is False
 
-        # 题目作用域可见
-        assert await repos.facts.get("challenge:chal_a", "pwn.heap") is not None
-        # 会话作用域不可见（跨维度不串）
-        assert await repos.facts.list("conversation:conv_solver") == []
-        # 另一个题目不可见
-        assert await repos.facts.get("challenge:chal_b", "pwn.heap") is None
+        # 会话作用域可见
+        assert await repos.facts.get("conversation:conv_solver", "pwn.heap") is not None
+        # 题目作用域不可见（绑定不再切换黑板归属）
+        assert await repos.facts.get("challenge:chal_a", "pwn.heap") is None
+        # 另一个会话不可见（哪怕绑定同一题目）
+        assert await repos.facts.list("conversation:conv_other") == []
 
-        # 同题另一会话（如控制台 Solver）能读到
         other = ToolContext(
             config=config,
             repos=repos,
             registry=None,  # type: ignore[arg-type]
             execution_service=None,  # type: ignore[arg-type]
-            conversation_id="conv_console",
+            conversation_id="conv_other",
             challenge_id="chal_a",
         )
         got = await blackboard_get({"key": "pwn.heap"}, other)
-        assert got.is_error is False and "堆布局确认" in got.content
+        assert got.is_error is True  # 会话隔离：读不到其他会话的黑板
+
+        # 子代理通过 blackboard_conversation_id 共享父会话黑板
+        child = ToolContext(
+            config=config,
+            repos=repos,
+            registry=None,  # type: ignore[arg-type]
+            execution_service=None,  # type: ignore[arg-type]
+            conversation_id="conv_child",
+            blackboard_conversation_id="conv_solver",
+            challenge_id="chal_a",
+        )
+        got2 = await blackboard_get({"key": "pwn.heap"}, child)
+        assert got2.is_error is False and "堆布局确认" in got2.content
 
     _run(tmp_path, body)
 

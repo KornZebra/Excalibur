@@ -124,6 +124,8 @@ async def test_flag_submit_binds_challenge_for_unbound_conversation(runtime) -> 
     assert outcome.ok
     flags = await repos.flags.list(conversation_id=conv["id"])
     assert len(flags) == 1
+    # 归属推断仍写 flags.challenge_id（统计维度）
     assert flags[0]["challengeId"] == "chal-x"
+    # 会话隔离（2026-12-29 修订）：推断**不再绑定会话**——误绑会让黑板与 WP 串题
     updated = await repos.conversations.get(conv["id"])
-    assert updated is not None and updated["challengeId"] == "chal-x"
+    assert updated is not None and updated["challengeId"] is None

@@ -104,6 +104,7 @@ def test_llm_request_body_is_utf8_encodable() -> None:
     client.channel = ChannelConfig(name="test", model="m", base_url="http://127.0.0.1:1/v1")
     client._stream_options_supported = True
     client._echo_reasoning = None
+    client._max_tokens_cap = None
     messages = [
         ChatMessage.user("解压附件"),
         ChatMessage.assistant("", []),

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 
 APP_NAME = "ctf-agent"
 #: 对外产品名（UI 标题 / FastAPI 文档 / CLI 描述）

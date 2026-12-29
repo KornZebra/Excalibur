@@ -70,12 +70,15 @@ class ToolContext:
 
     @property
     def blackboard_scope(self) -> str:
-        """黑板作用域键（U18）：绑定题目 → ``challenge:<id>``，否则 ``conversation:<cid>``。
+        """黑板作用域键：**一律会话作用域** ``conversation:<cid>``。
 
-        同一题目的所有会话（控制台 Solver、升级自会话的对话、子代理）共享同一作用域，
-        不同题目之间完全隔离。
+        会话隔离（2026-12-29 修订）：此前「绑定题目 → challenge 作用域，同题会话共享
+        黑板」的设计让误绑会话（归属推断按首条消息子串匹配题名）直接读到别的题的
+        结论（如 supersql 会话混入 ClearLedger 的 rev.vm.*），WP 也随之串题。
+        现在不同会话不管是否绑定题目、是否同项目，黑板都完全独立；子代理仍通过
+        ``blackboard_conversation_id`` 共享父会话黑板。题目维度聚合只用于统计。
         """
-        return fact_scope(self.challenge_id, self.facts_conversation_id)
+        return fact_scope(None, self.facts_conversation_id)
 
     async def notify(self, event_type: str, data: dict[str, Any] | None = None) -> None:
         if self.emit:

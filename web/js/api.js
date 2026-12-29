@@ -331,6 +331,13 @@
     importSessionWriteup: function (id) {
       return request('/api/kb/from-session/' + encodeURIComponent(id), { method: 'POST' });
     },
+    /** 重新生成会话 WP：单次 LLM 调用重写 writeup.md；extraRequirements 为空表示无额外要求 */
+    regenerateWriteup: function (id, extraRequirements) {
+      return request('/api/conversations/' + encodeURIComponent(id) + '/writeup/regenerate', {
+        method: 'POST',
+        body: { extraRequirements: extraRequirements || '' }
+      });
+    },
     /** 知识库检索（管理面板用） */
     searchKb: function (q, opts) {
       opts = opts || {};

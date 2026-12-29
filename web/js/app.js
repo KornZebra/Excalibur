@@ -58,6 +58,7 @@
     },
     queuedCount: 0,         // 当前队列积压条数（提示条 + 角标翻转）
     pendingSteerCard: null, // 本地已渲染、等待服务端 id 的引导气泡（防重复渲染）
+    progressByConv: {},     // 会话 ID → 最近一次任务进度（切换会话回来时恢复进度栏）
 
     // 路由
     route: '/chat'              // 默认进入对话（AI 解题入口）
@@ -494,6 +495,9 @@
     if (refs.wpMd) refs.wpMd.disabled = !canDownload;
     if (refs.wpDocx) refs.wpDocx.disabled = !canDownload;
     if (refs.wpKb) refs.wpKb.disabled = !canDownload;
+    // 重新生成：选中会话即可用（无证据时后端 409 提示），未选会话禁用
+    if (refs.wpRegen) refs.wpRegen.disabled = !state.conversationId;
+    if (!state.conversationId && refs.wpRegenBox) refs.wpRegenBox.hidden = true;
 
     if (!state.conversationId) {
       refs.wpBadge.textContent = '未选择';
@@ -562,6 +566,32 @@
     } finally {
       refs.wpKb.disabled = false;
       refs.wpKb.textContent = '导入知识库';
+    }
+  }
+
+  /** 重新生成 WP：可选额外要求（留空 = 无额外要求），单次 LLM 调用重写 writeup.md */
+  async function regenerateWriteup() {
+    if (!state.conversationId || !refs.wpRegenSubmit) return;
+    var cid = state.conversationId;
+    var extra = refs.wpRegenExtra ? refs.wpRegenExtra.value.trim() : '';
+    refs.wpRegenSubmit.disabled = true;
+    refs.wpRegenSubmit.textContent = '生成中…（约需 1-3 分钟）';
+    try {
+      var resp = await CTFA.api.regenerateWriteup(cid, extra);
+      if (state.conversationId !== cid) return;   // 会话已切换，丢弃过期结果
+      CTFA.timeline.notice(
+        'WP 已重新生成（' + ((resp && resp.chars) || 0) + ' 字符'
+        + (extra ? '，含额外要求' : '') + '），可在 WP 栏目预览或下载', 'info');
+      if (refs.wpRegenBox) refs.wpRegenBox.hidden = true;
+      await loadWriteup();
+    } catch (err) {
+      if (state.conversationId !== cid) return;
+      CTFA.timeline.notice('WP 重新生成失败：' + ((err && err.message) || err), 'error');
+    } finally {
+      if (refs.wpRegenSubmit) {
+        refs.wpRegenSubmit.disabled = false;
+        refs.wpRegenSubmit.textContent = '开始重新生成';
+      }
     }
   }
 
@@ -1459,6 +1489,14 @@
         state.steer.lastEventId = st.lastEventId || 0;
         CTFA.timeline.beginRun();
         renderRunStatus();
+        // 恢复任务进度栏：优先用本会话最近一次进度；没有就用占位文本，
+        // 下一个 progress 事件到达后自动刷新为实时内容。
+        var saved = state.progressByConv[state.conversationId];
+        if (saved) {
+          CTFA.timeline.setProgress(saved.stage, saved.message, saved.iteration);
+        } else {
+          CTFA.timeline.setProgress('任务运行中', st.round ? '第 ' + st.round + ' 轮 · 等待下一步进度…' : '等待下一步进度…');
+        }
         queued.forEach(function (m) {
           if (m && m.id) CTFA.timeline.markSteerStatus(m.id, 'queued');
         });
@@ -1549,6 +1587,12 @@
       /* 进度 / 规划 / 任务清单 */
       progress: function (d) {
         d = d || {};
+        // 按会话记录最近进度：切换会话再切回来时恢复进度栏（配合 recoverSteerState）
+        if (state.conversationId) {
+          state.progressByConv[state.conversationId] = {
+            stage: d.stage, message: d.message, iteration: d.iteration
+          };
+        }
         CTFA.timeline.setProgress(d.stage, d.message, d.iteration);
         if ((d.stage === 'flag' && d.validated) || (d.stage === 'flag_submitted' && d.value)) {
           handleFlagCaptured(d);
@@ -1758,6 +1802,23 @@
     if (refs.wpMd) refs.wpMd.addEventListener('click', function () { downloadWriteup('md'); });
     if (refs.wpDocx) refs.wpDocx.addEventListener('click', function () { downloadWriteup('docx'); });
     if (refs.wpKb) refs.wpKb.addEventListener('click', importWriteupToKb);
+
+    // WP 重新生成：展开弹层（额外要求可选），提交后单次 LLM 重写
+    if (refs.wpRegen) {
+      refs.wpRegen.addEventListener('click', function () {
+        if (!state.conversationId) return;
+        if (refs.wpRegenExtra) refs.wpRegenExtra.value = '';
+        if (refs.wpRegenBox) refs.wpRegenBox.hidden = !refs.wpRegenBox.hidden;
+      });
+    }
+    if (refs.wpRegenCancel) {
+      refs.wpRegenCancel.addEventListener('click', function () {
+        if (refs.wpRegenBox) refs.wpRegenBox.hidden = true;
+      });
+    }
+    if (refs.wpRegenSubmit) {
+      refs.wpRegenSubmit.addEventListener('click', regenerateWriteup);
+    }
 
     // 会话导出（JSONL）
     if (refs.exportDownload) refs.exportDownload.addEventListener('click', downloadSessionExport);
@@ -1973,6 +2034,11 @@
       wpMeta: $('wp-meta'),
       wpMd: $('wp-download-md'),
       wpDocx: $('wp-download-docx'),
+      wpRegen: $('wp-regen'),
+      wpRegenBox: $('wp-regen-box'),
+      wpRegenExtra: $('wp-regen-extra'),
+      wpRegenSubmit: $('wp-regen-submit'),
+      wpRegenCancel: $('wp-regen-cancel'),
       wpKb: $('wp-import-kb'),
       wpPreview: $('wp-preview'),
       exportBadge: $('export-badge'),

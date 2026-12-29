@@ -17,6 +17,60 @@
 - 回归测试 `tests/test_echo_reasoning.py`（7 项）：序列化字段、自动探测翻转、
   显式开/关语义、无关 400 不误翻转。
 
+## [1.4.2] - 2026-12-29
+
+### 修复 · 截断治理与补全预算
+
+- **思考流退化重复止损**：thinking 模型的循环思考会把 max_tokens 静默烧光
+  （finish_reason=length 且无 tool_calls），退化重复检测从正文流扩展到思考流
+  （同一保守阈值），提前中止省下剩余预算。
+- **max_tokens 超限自适应**：端点对补全预算返回 400 时客户端折半并记忆
+  （通道级持久，下限 4096），可放心把 `max_completion_tokens` 配到端点未验证的大值。
+- **截断错误信息带诊断参数**：错误提示现在包含 finish_reason 与本轮实际生效的
+  `max_tokens` 预算（`ModelResponse.raw` 透传）。
+- 续跑提示（TRUNCATION_CONTINUE_PROMPT）补充 thinking 模式指引：
+  思考内容同样占用生成长度，请压缩思考立即行动。
+- 回归测试 `tests/test_max_tokens_cap.py`（3 项）。
+
+### 修复 · 工具清单重复导致的 503（Kimi 网关 11152）
+
+- 注册表是进程级长寿对象：研究工具（research_status/record/recall）每轮运行
+  重新注册同名新定义，第二轮起「可见工具 + 新研究工具」拼接使 schemas 数组
+  含重复工具名。OpenAI/DeepSeek 容忍重复，Kimi 等严格网关直接拒绝
+  （`the tool name is invalid or duplicated`）。
+- 修复：组装点统一过 `dedupe_tools_by_name` 闸门（研究工具组装时先剔除
+  注册表中的旧定义再追加新定义）；回归测试 `tests/test_tool_dedupe.py`（3 项）。
+
+### 修复 · 会话隔离（黑板/工作区串题）
+
+- 归属推断按首条消息**子串匹配题名**自动绑定会话到题目，曾把 supersql 会话误绑到
+  ClearLedger：黑板作用域随之切到 `challenge:clearledger`，WP 混入其他题的
+  `rev.vm.*` 条目。
+- 修复后**黑板一律会话作用域**（`conversation:<cid>`）：不同会话不管是否绑定题目、
+  是否同项目，黑板完全独立；子代理仍通过 `blackboard_conversation_id` 共享父会话。
+- **工作区一律会话私有**：绑定题目的会话不再共享 `workspace/challenge/<id>`；
+  题目工作区保留供题目导入/升级迁移。
+- 运行循环与 flag_submit **不再自动绑定会话到题目**；归属推断仅写
+  `flags.challenge_id`（统计维度），不影响黑板与 WP。
+- 前端黑板/WP 面板按会话作用域查询（`/api/facts` 只传 conversation_id 时忽略绑定）。
+- 存量修复脚本：challenge 作用域中各会话亲写条目回迁会话作用域（较新者胜），
+  解绑确认误绑的会话。
+
+### 新增 · WP 重新生成
+
+- `POST /api/conversations/{id}/writeup/regenerate`（`extra_requirements` 可选）：
+  单次 LLM 调用基于会话黑板/执行记录/flag/旧 WP 底稿重写 `writeup.md`，不启动任务。
+- WP 写作规范：关键步骤每一步要有**详细的分析过程**（假设→依据→操作→观察→结论）；
+  文末附**完整可运行的 exp 脚本**（单文件、可直接保存运行）。系统提示词与
+  report_generate 工具描述同步加入该规范。
+- 前端 WP 栏目新增「重新生成」按钮：弹层可选填额外要求，留空按默认规范。
+
+### 修复 · 任务进度栏切换会话后消失
+
+- 按会话记录最近一次任务进度；切换回运行中的会话时恢复进度栏显示并重连事件流，
+  下一个 progress 事件自动刷新为实时内容。
+- 进度栏支持点击折叠 / 展开。
+
 ## [1.4.0] - 2026-12-29
 
 ### 新增 · 知识库（KB）：外源 writeup 沉淀与自动检索

@@ -59,17 +59,20 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     note = str(args.get("note") or "").strip()
     source = str(args.get("source") or "agent").strip()
 
-    # 未在下拉框绑定题目的会话，按标题/首条用户消息保守推断，避免 FLAG 丢失题目归属
+    # 未显式绑定题目的会话：归属推断只用于 **flag 归属统计**（flags.challenge_id），
+    # 不再绑定会话（conversations.challenge_id）——推断按首条消息子串匹配题名，
+    # 会把无关会话误绑到题目上（黑板与 WP 随之串题）。
     challenge_id = ctx.challenge_id
+    inferred_challenge_id: str | None = None
     if not challenge_id and ctx.conversation_id:
         try:
             conv = await ctx.repos.conversations.get(ctx.conversation_id)
             if conv:
-                challenge_id = await infer_conversation_challenge(ctx.repos, conv)
-                if challenge_id:
-                    await ctx.repos.conversations.set_challenge(ctx.conversation_id, challenge_id)
+                inferred_challenge_id = await infer_conversation_challenge(ctx.repos, conv)
         except Exception:  # noqa: BLE001 - 推断失败不影响 FLAG 记录
-            challenge_id = None
+            inferred_challenge_id = None
+    # flag 归属优先级：显式绑定 > 推断（仅统计维度，不影响黑板/工作区）
+    attribution_challenge_id = challenge_id or inferred_challenge_id
 
     pattern = DEFAULT_FLAG_PATTERN
     challenge = None
@@ -108,7 +111,7 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     record = await ctx.repos.flags.add(
         value=value,
         conversation_id=ctx.conversation_id,
-        challenge_id=challenge_id,
+        challenge_id=attribution_challenge_id,
         fmt=fmt,
         validated=validated,
         source=source,
@@ -124,7 +127,7 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
             "value": value,
             "flagId": record["id"],
             "conversationId": ctx.conversation_id,
-            "challengeId": challenge_id,
+            "challengeId": attribution_challenge_id,
         },
     )
 

@@ -1,7 +1,8 @@
 """writeup 生成内置工具：report_generate。
 
 汇总「黑板 facts + 工具执行记录 + flag 记录」生成结构化 writeup（Markdown），
-并写入 ``workspace/challenge/{id}/writeup.md``，同时把内容返回给模型做最终校对。
+并写入**会话私有工作区**的 ``writeup.md``（会话隔离：不同会话互不可见），
+同时把内容返回给模型做最终校对与 exp 脚本补充。
 
 渲染纪律（防止 WP 变成「过程流水账」）：
 - 黑板事实**分级**：失败/排除/计划/内部记录类条目只进「已排除路径与背景记录」一行摘要，
