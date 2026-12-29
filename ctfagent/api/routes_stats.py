@@ -14,9 +14,14 @@
 - ``recentFlags``      最近捕获的 FLAG
 - ``recentChallenges`` 最近更新的题目（含状态）
 
-统计口径：**已捕获 flag 即视为已解答**，因此「解题数 = 已捕获 FLAG 数」、
-「解题成功率 = 解题数 / 题目总数」；题目维度的归属状态（`verdict` / 绑定会话 flag）
-另存于 ``status`` 备查。
+统计口径（两个指标并存，量纲不同）：
+
+- **解题数 = 已捕获 FLAG 数**（一次捕获即一次解答，含重复提交）；
+- **解题成功率 = 有 flag 的题目数 / 题目总数**（题目维度，分子分母同量纲，
+  不会被「一题多 flag」顶到 100% 以上）；题目归属状态另存于 ``status`` 备查。
+
+历史数据中未绑定题目的会话与 FLAG 由 :mod:`ctfagent.storage.attribution`
+在启动时幂等回填，避免成功率恒为 0%。
 
 项目维度（U19）
 ---------------
@@ -171,7 +176,8 @@ async def dashboard_stats(
     # 两个口径并存：
     #   · 解题数 = 已捕获 FLAG 数（产品既定口径：拿到 flag 即视为一次解答）；
     #   · 解题成功率 = **有 flag 的题目数 / 题目总数**（题目维度）。
-    # 后者分子分母同量纲，不会被「一题多 flag」顶到 100% 以上。
+    # 后者分子分母同量纲，不会被「一题多 flag」顶到 100% 以上；
+    # 依赖 conversations / flags 的 challenge_id 归属（启动时由 attribution 回填）。
     challenges = await repos.challenges.list_with_status(limit=500)
     if project_id:
         allowed = set(project_challenge_ids)

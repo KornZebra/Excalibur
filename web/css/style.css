@@ -619,6 +619,8 @@ select:focus, .search:focus, .modal-input:focus, textarea:focus {
   line-height: 1.7;
 }
 .wp-preview[hidden] { display: none; }
+.export-field { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+#export-filename { width: 100%; box-sizing: border-box; }
 
 .flag-value { color: var(--accent); word-break: break-all; }
 .challenge-card {
@@ -1213,7 +1215,9 @@ select:focus, .search:focus, .modal-input:focus, textarea:focus {
   overflow-y: auto;
   overflow-x: hidden;
   padding: 18px 20px 28px;
-  scroll-behavior: smooth;
+  /* 注意：不要加 scroll-behavior: smooth。流式输出时贴底跟随由 timeline.js 的 rAF 缓动完成；
+     CSS 平滑滚动会让每帧的 scrollTop 写入变成未完成的动画，导致跟随滞后、scroll 事件被误判为
+     用户上滚而停止跟随（表现为闪烁/跳回/错位）。显式跳转（轮次导航/回到底部）仍用 JS smooth。 */
 }
 .tl-inner { display: flex; flex-direction: column; gap: 14px; max-width: 1000px; margin: 0 auto; }
 
@@ -1618,6 +1622,11 @@ img.avatar { object-fit: contain; image-rendering: pixelated; border-radius: 0 6
 .md { font-size: 13.5px; line-height: 1.68; color: var(--text); word-break: break-word; }
 .md > *:first-child { margin-top: 0; }
 .md > *:last-child { margin-bottom: 0; }
+/* 流式 Markdown 的分块容器：已定稿前缀(.md-stable) + 未完成尾部(.md-tail)。
+   首块去上边距、尾块去下边距，与整段渲染（.md > *:first-child/:last-child）的排版保持一致。 */
+.md-stable:empty, .md-tail:empty { display: none; }
+.md > .md-stable > *:first-child { margin-top: 0; }
+.md > .md-tail > *:last-child { margin-bottom: 0; }
 .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 {
   margin: 16px 0 7px;
   color: var(--text);
@@ -2184,6 +2193,41 @@ body.drop-active .drop-overlay { display: flex; }
 }
 .list-item:hover .li-move, .li-move:focus-visible { opacity: 1; }
 .li-move:hover { color: var(--accent); background: var(--accent-soft); }
+
+/* 会话卡片右侧实时状态徽标：转圈（进行中）/ 勾选（已结束） */
+.conv-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  align-self: center;
+}
+.conv-status-icon {
+  display: block;
+  width: 15px;
+  height: 15px;
+  background-color: var(--accent);
+  -webkit-mask: url('/assets/icons/loader-circle.svg') center / contain no-repeat;
+  mask: url('/assets/icons/loader-circle.svg') center / contain no-repeat;
+}
+.conv-status[data-status="running"] .conv-status-icon {
+  animation: conv-spin .9s linear infinite;
+}
+.conv-status[data-status="done"] .conv-status-icon {
+  background-color: var(--ok);
+  -webkit-mask: url('/assets/icons/circle-check.svg') center / contain no-repeat;
+  mask: url('/assets/icons/circle-check.svg') center / contain no-repeat;
+  animation: none;
+}
+@keyframes conv-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .conv-status[data-status="running"] .conv-status-icon { animation-duration: 2.4s; }
+}
 
 /* ============================================================================
  * U2b 会话删除 / 批量删除

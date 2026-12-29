@@ -9,8 +9,7 @@
 <link rel="stylesheet" href="css/style.css">
 <script>
 /* 主题预置（U1）：必须在样式生效前跑，避免首屏闪主题。
-   与登录页主题保持一致：登录成功时已把登录页主题写入 ctfa.theme；
-   若直接访问则回退读取 excalibur.login.theme，缺省明亮 —— 详见 js/theme.js */
+   与登录页共享同一主题：优先读 ctfa.theme，回退 excalibur.login.theme，缺省暗色 —— 详见 js/theme.js */
 (function () {
   var themes = ['light', 'dark'];
   var stored = null;
@@ -18,7 +17,7 @@
     stored = window.localStorage.getItem('ctfa.theme')
       || window.localStorage.getItem('excalibur.login.theme');
   } catch (e) { stored = null; }
-  var theme = themes.indexOf(stored) >= 0 ? stored : 'light';
+  var theme = themes.indexOf(stored) >= 0 ? stored : 'dark';
   document.documentElement.setAttribute('data-theme', theme);
 })();
 </script>
@@ -297,6 +296,7 @@
       <button type="button" data-tab="facts" class="on" role="tab">黑板</button>
       <button type="button" data-tab="flags" role="tab">Flag</button>
       <button type="button" data-tab="wp" role="tab">WP</button>
+      <button type="button" data-tab="export" role="tab">会话导出</button>
     </div>
 
     <div class="tabpane pane-grow" data-pane="facts">
@@ -323,6 +323,22 @@
         <p class="wp-hint">WP 由会话中生成的 writeup.md 提供，支持 Markdown 与 Word 两种格式直接下载。</p>
       </div>
       <div class="wp-preview md" id="wp-preview" hidden></div>
+    </div>
+
+    <div class="tabpane pane-grow" data-pane="export" hidden>
+      <div class="wp-card">
+        <div class="wp-card-head">
+          <span class="wp-card-title">会话导出</span>
+          <span class="badge" id="export-badge">未选择</span>
+        </div>
+        <div class="wp-meta" id="export-meta">选择会话后可导出 JSONL</div>
+        <label class="export-field" for="export-filename">下载文件名（选填）</label>
+        <input type="text" class="search" id="export-filename" placeholder="留空则按当前会话 ID 命名" autocomplete="off" spellcheck="false">
+        <div class="wp-actions">
+          <button type="button" class="btn primary wp-btn" id="export-download" disabled>下载 JSONL (.jsonl)</button>
+        </div>
+        <p class="wp-hint">导出当前会话的全部内容：对话、思考过程、工具调用与执行记录、附件与 Flag 等。</p>
+      </div>
     </div>
 
   </aside>
@@ -373,13 +389,13 @@
         </button>
         <div class="reviewer-panel" id="reviewer-panel" hidden>
           <div class="seg seg-sm" id="reviewer-switch" role="group" aria-label="会话审查模式">
-            <button type="button" data-reviewer="human" title="每条命令等待人工确认">🧑 人工审查</button>
-            <button type="button" data-reviewer="audit_agent" title="独立审计模型自动裁决，秒级">🤖 Agent 快速审查</button>
-            <button type="button" data-reviewer="none" title="信任所有命令，无需审查（需确认）">⚡ 完全访问</button>
+            <button type="button" data-reviewer="human" title="每条命令等待人工确认">人工审查</button>
+            <button type="button" data-reviewer="audit_agent" title="独立审计模型自动裁决，秒级">AI 快速审查</button>
+            <button type="button" data-reviewer="none" title="信任所有命令，无需审查（需确认）">完全访问</button>
           </div>
           <div class="reviewer-panel-row">
             <span class="reviewer-hint" id="reviewer-hint">选择会话后可切换</span>
-            <span class="chip" id="reviewer-none-badge" hidden>⚡ 命令不经审查</span>
+            <span class="chip" id="reviewer-none-badge" hidden>命令不经审查</span>
             <button type="button" class="mini-btn" id="btn-hitl-history" title="查看审查裁决历史（留痕与执行闭环）">📜 审查历史</button>
           </div>
         </div>
@@ -443,6 +459,7 @@
 <script src="js/dashboard.js"></script>
 <script src="js/config.js"></script>
 <script src="js/models.js"></script>
+<script src="js/notify.js"></script>
 <script src="js/app.js"></script>
 <script type="module">
   import { mountConsoleScene } from './js/console-scene.js';

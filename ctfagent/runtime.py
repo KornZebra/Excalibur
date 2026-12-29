@@ -101,6 +101,13 @@ class Runtime:
     async def create(cls, config: AppConfig, *, approver: Any = None) -> Runtime:
         db = Database(config.database_path)
         await db.connect()
+        # 历史会话/FLAG 常未绑定题目，回填后看板的题目维度成功率才不会恒为 0
+        try:
+            from .storage.attribution import backfill_challenge_attribution
+
+            await backfill_challenge_attribution(db)
+        except Exception:  # noqa: BLE001 - 回填失败不阻断启动
+            logger.warning("题目归属回填失败", exc_info=True)
         repos = Repos(db)
 
         registry = ToolRegistry(expose_all=not config.agent.tool_search_enabled)

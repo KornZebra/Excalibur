@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -245,6 +246,38 @@ def _frame(seq: int, event_type: str, data: dict[str, Any]) -> dict[str, str]:
         "id": str(seq),
         "event": event_type,
         "data": clean_json(body),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 全局任务概览（会话列表实时状态徽标 + 跨会话 FLAG 系统提醒）
+# ---------------------------------------------------------------------------
+@router.get("/api/tasks/overview", summary="全局运行中会话与最近 FLAG")
+async def tasks_overview(request: Request) -> dict[str, Any]:
+    """一次请求返回所有活跃会话 ID 与最近 FLAG，供前端低频轮询。
+
+    与 per-conversation SSE 互补：用户停留在会话 A 时，也能实时看到会话 B
+    的转圈状态与解题成功提醒。
+    """
+    runtime = get_runtime(request)
+    active = runtime.steering.active_conversations()
+    rows = await runtime.repos.db.fetchall(
+        "SELECT id, conversation_id, challenge_id, value, submitted_at FROM flags "
+        "ORDER BY submitted_at DESC LIMIT 40"
+    )
+    return {
+        "activeConversationIds": active,
+        "recentFlags": [
+            {
+                "id": r["id"],
+                "conversationId": r.get("conversation_id") or "",
+                "challengeId": r.get("challenge_id") or "",
+                "value": r.get("value") or "",
+                "submittedAt": float(r.get("submitted_at") or 0),
+            }
+            for r in rows
+        ],
+        "serverTime": time.time(),
     }
 
 

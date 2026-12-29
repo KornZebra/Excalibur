@@ -241,7 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--reviewer",
         default=None,
         choices=["human", "audit", "none"],
-        help="审查模式（U6）：human=人工逐条审（默认）；audit=Agent 快速审查；none=完全访问",
+        help="审查模式（U6）：none=完全访问（默认）；human=人工逐条审；audit=AI 快速审查",
     )
     parser.add_argument("--show-thinking", action="store_true", help="实时显示模型思考过程")
     parser.add_argument("--no-results", action="store_true", help="不打印工具输出")
@@ -315,7 +315,7 @@ async def run_cli(args: argparse.Namespace) -> int:
         print(f"{APP_NAME} v{__version__}")
         reviewer_label = {
             "human": "🧑 人工审查",
-            "audit_agent": "🤖 Agent 快速审查",
+            "audit_agent": "AI 快速审查",
             "none": "⚡ 完全访问",
         }.get(config.hitl.default_reviewer, config.hitl.default_reviewer)
         print(

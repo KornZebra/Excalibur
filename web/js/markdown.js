@@ -311,9 +311,67 @@
     return renderBlocks(text.split('\n'));
   }
 
+  /**
+   * 流式渲染用：返回 src 中「已定稿」的前缀长度。
+   *
+   * 前缀之后无论再追加什么文本，前缀的块级渲染结果都不会改变，流式输出时可把
+   * 前缀一次性渲染并固定，只对后缀（未完成块）做增量重绘，避免整段 innerHTML
+   * 反复重排导致的闪烁/跳动。判定规则（与 renderBlocks 的块边界一致）：
+   * - 闭合围栏代码块之后；
+   * - 标题 / 水平线行（行完整且有换行）之后；
+   * - 空行之后且下一个非空行不是引用续接（>）或缩进续行（列表嵌套/续行）。
+   * 末尾没有换行的行视为「仍在输出」，不定稿。
+   */
+  function stableLength(src) {
+    if (!src) return 0;
+    var text = String(src);
+    var len = text.length;
+    var fence = '';
+    var i = 0;
+    var stable = 0;
+    while (i < len) {
+      var nl = text.indexOf('\n', i);
+      if (nl === -1) break;                 // 末尾行未换行：仍在输出
+      var line = text.slice(i, nl).replace(/\r$/, '');
+      var lineEnd = nl + 1;
+      if (fence) {
+        var closeRe = fence === '`' ? /^\s*`{3,}\s*$/ : /^\s*~{3,}\s*$/;
+        if (closeRe.test(line)) { fence = ''; stable = lineEnd; }
+        i = lineEnd;
+        continue;
+      }
+      var fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (fenceMatch) { fence = fenceMatch[1].charAt(0); i = lineEnd; continue; }
+      if (/^\s*$/.test(line)) {
+        // 空行：向后找下一个非空行，判断该空行是否可能被「续接」进同一块
+        var j = lineEnd;
+        var nextLine = null;
+        while (j < len) {
+          var nl2 = text.indexOf('\n', j);
+          var raw = nl2 === -1 ? text.slice(j) : text.slice(j, nl2);
+          var cleaned = raw.replace(/\r$/, '');
+          if (cleaned.trim() !== '') { nextLine = cleaned; break; }
+          if (nl2 === -1) break;
+          j = nl2 + 1;
+        }
+        if (nextLine === null) { i = lineEnd; continue; }   // 后面还没有新内容：不定稿
+        if (/^\s*>/.test(nextLine) || /^[ \t]+\S/.test(nextLine)) { i = lineEnd; continue; }
+        if (i > stable) stable = i;
+        i = lineEnd;
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(line) || /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+        if (lineEnd > stable) stable = lineEnd;
+      }
+      i = lineEnd;
+    }
+    return stable;
+  }
+
   CTFA.markdown = {
     render: render,
     renderInline: renderInline,
-    escapeHtml: escapeHtml
+    escapeHtml: escapeHtml,
+    stableLength: stableLength
   };
 })(window);

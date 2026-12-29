@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from ..models.history import MISSING_TOOL_RESULT, repair_tool_pairing
 from ..models.types import ChatMessage
 from .summarizer import REDUCED_TOOL_CHARS, REDUCTION_THRESHOLD, IntentLedger, condense_whitespace
 
@@ -86,7 +87,7 @@ def build_context(
 ) -> list[ChatMessage]:
     """组装发送给模型的消息列表：system + （reduction 后的）历史 + 当前用户消息。"""
     policy = policy or ContextPolicy()
-    reduced = reduce_history(history, policy=policy)
+    reduced = repair_tool_pairing(reduce_history(history, policy=policy))
     messages: list[ChatMessage] = [ChatMessage.system(system_prompt)]
     messages.extend(m for m in reduced if m.role != "system")
     if user_message is not None:
@@ -143,7 +144,10 @@ def _into_blocks(messages: list[ChatMessage]) -> list[list[ChatMessage]]:
                 blocks.append(current)
             current = [message]
             continue
-        if message.role == "tool" and current and current[-1].role == "assistant":
+        # 一个 assistant 可能并发发起多个 tool_calls，其后的**所有** tool 结果都属于同一块；
+        # 只判断 current[-1].role == "assistant" 会把第 2 个及之后的并行结果拆成独立块，
+        # 压缩丢块时留下孤立 tool 消息（接口 400）。
+        if message.role == "tool" and current and current[0].role == "assistant":
             current.append(message)
             continue
         if current:
@@ -187,10 +191,10 @@ def compress_messages(
         used += block_tokens
     kept.reverse()
 
-    # 至少保留最后一条用户消息
+    # 至少保留最后一条用户消息（插到最前保持时间顺序；追加到末尾会把旧消息排到新块之后）
     last_user_block = next((b for b in reversed(rest) if any(m.role == "user" for m in b)), None)
     if last_user_block is not None and last_user_block not in kept:
-        kept.append(last_user_block)
+        kept.insert(0, last_user_block)
         used += estimate_messages_tokens(last_user_block)
 
     # 工具输出再截断
@@ -235,7 +239,8 @@ def compress_messages(
             )
         else:
             result.append(system)
-    result.extend(compressed)
+    # 压缩是最后一层保险：无论块怎么丢，发给模型的序列都必须满足 tool_calls/tool 配对
+    result.extend(repair_tool_pairing(compressed))
     return result
 
 
@@ -277,6 +282,7 @@ def extract_flag_candidates(text: str, pattern: str) -> list[str]:
 
 
 __all__ = [
+    "MISSING_TOOL_RESULT",
     "ContextPolicy",
     "build_context",
     "compress_messages",
@@ -287,5 +293,6 @@ __all__ = [
     "extract_flag_candidates",
     "fits_budget",
     "reduce_history",
+    "repair_tool_pairing",
     "strip_reasoning",
 ]

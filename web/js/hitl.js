@@ -1,11 +1,11 @@
 /* ============================================================================
  * hitl.js — 多模式审查（U6c）：会话审查模式切换器 + 审查历史弹窗
  * ----------------------------------------------------------------------------
- * - 审查模式三选项：🧑 人工审查 / 🤖 Agent 快速审查 / ⚡ 完全访问；
+ * - 审查模式三选项：人工审查 / AI 快速审查 / 完全访问；
  *   切换条常驻在输入区（composer）下方，未选会话时点击会提示先选会话；
  * - 会话级覆盖 > 全局默认（inherited=true 显示"跟随全局"提示）；
  * - 切"完全访问"必须过确认框（"所有命令将不经审查直接执行"）；
- * - 完全访问生效时切换条旁常驻黄色 ⚡ 徽标；
+ * - 完全访问生效时切换条旁常驻黄色徽标；
  * - 「📜 审查历史」按钮打开弹窗：按会话/审查者/裁决过滤 GET /api/hitl/decisions，
  *   点开看参数 JSON、改参 diff 与执行结果摘要（审计闭环）。
  * 对外：CTFA.hitl.*
@@ -17,9 +17,9 @@
   var doc = global.document;
 
   var REVIEWER_LABELS = {
-    human: '🧑 人工审查',
-    audit_agent: '🤖 Agent 快速审查',
-    none: '⚡ 完全访问'
+    human: '人工审查',
+    audit_agent: 'AI 快速审查',
+    none: '完全访问'
   };
 
   var hooks = {};
@@ -119,7 +119,7 @@
   }
 
   function reviewerLabel(value) {
-    return { human: '🧑 人工', audit_agent: '🤖 Agent 审计', policy: '⚡ 完全访问', whitelist: '✓ 白名单' }[value] || value || '—';
+    return { human: '人工', audit_agent: 'AI 审计', policy: '完全访问', whitelist: '白名单' }[value] || value || '—';
   }
 
   function renderHistory(root, decisions) {
@@ -207,8 +207,8 @@
     convInput.spellcheck = false;
     if (conversationId()) convInput.value = conversationId(); // 默认过滤当前会话
     var reviewerSel = el('select', 'hitl-filter-reviewer');
-    [['', '全部审查者'], ['human', '🧑 人工'], ['audit_agent', '🤖 Agent 审计'],
-     ['policy', '⚡ 完全访问'], ['whitelist', '✓ 白名单']].forEach(function (pair) {
+    [['', '全部审查者'], ['human', '人工'], ['audit_agent', 'AI 审计'],
+     ['policy', '完全访问'], ['whitelist', '白名单']].forEach(function (pair) {
       var opt = el('option', '', pair[1]);
       opt.value = pair[0];
       reviewerSel.appendChild(opt);

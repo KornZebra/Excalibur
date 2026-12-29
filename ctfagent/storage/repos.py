@@ -10,6 +10,7 @@ import time
 import uuid
 from typing import Any
 
+from ..models.history import repair_tool_pairing
 from ..models.types import ChatMessage, ToolCall, Usage
 from ..scope import parse_scope
 from ..state.clock import now_iso as _now_iso
@@ -274,8 +275,21 @@ class MessageRepo:
             "SELECT * FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT ?",
             (conversation_id, limit),
         )
+        rows.reverse()
+        # 窗口边界对齐：按条数截断可能落在 assistant(tool_calls) 与其 tool 结果之间。
+        # 若窗口首条是 tool 消息，把前驱（发起调用的 assistant，或同块更早的 tool 结果）一并取回，
+        # 否则历史以"孤立 tool 消息"开头，OpenAI 兼容接口直接 400
+        # （Messages with role 'tool' must be a response to a preceding message with 'tool_calls'）。
+        while rows and rows[0].get("role") == "tool":
+            previous = await self.db.fetchone(
+                "SELECT * FROM messages WHERE conversation_id=? AND seq < ? ORDER BY seq DESC LIMIT 1",
+                (conversation_id, rows[0].get("seq")),
+            )
+            if previous is None:
+                break
+            rows.insert(0, previous)
         messages: list[ChatMessage] = []
-        for row in reversed(rows):
+        for row in rows:
             data = _normalize_message(row)
             if exclude_queued and data.get("deliveryStatus") == "queued":
                 continue
@@ -305,7 +319,9 @@ class MessageRepo:
                 for tc in (data.get("toolCalls") or [])
             ]
             messages.append(ChatMessage.assistant(data["content"], tool_calls))
-        return messages
+        # 最后一道规范化：补齐悬空 tool_calls 的占位结果、收拢被引导消息隔开的工具结果、
+        # 丢弃孤立 tool 消息——保证返回的历史可直接发给 OpenAI 兼容接口。
+        return repair_tool_pairing(messages)
 
     async def mark_delivered(self, message_ids: list[str]) -> None:
         """把引导消息标记为已投递（``queued → delivered``）。空列表直接返回。"""

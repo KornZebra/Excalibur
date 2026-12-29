@@ -159,7 +159,12 @@ class ModelResponse(BaseModel):
         return bool(self.tool_calls)
 
     def to_message(self) -> ChatMessage:
-        return ChatMessage.assistant(self.content, self.tool_calls)
+        return ChatMessage(
+            role="assistant",
+            content=self.content,
+            tool_calls=self.tool_calls,
+            reasoning=self.reasoning or None,
+        )
 
 
 class ToolOutcome(BaseModel):

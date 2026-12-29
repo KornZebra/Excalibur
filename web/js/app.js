@@ -25,6 +25,9 @@
     conversations: [],
     challenges: [],
     config: {},
+    activeConversationIds: [],   // 全局运行中会话（会话列表转圈徽标）
+    tasksSeeded: false,          // 首次拉取 /api/tasks/overview 仅建立 FLAG 基线
+    tasksTimer: null,
 
     // 当前会话
     conversationId: null,
@@ -190,7 +193,89 @@
     if (!(CTFA.conversations && CTFA.conversations.state.mode)) {
       li.appendChild(moveButton(conversation));                            // U8：归属到项目
     }
+    var status = statusBadge(conversation);
+    if (status) li.appendChild(status);                                    // 右侧实时状态徽标
     return li;
+  }
+
+  function isConversationRunning(id) {
+    if (state.activeConversationIds.indexOf(id) >= 0) return true;
+    return !!(state.conversationId === id && state.running);
+  }
+
+  /** 进行中 → 转圈；已结束（有消息历史）→ 勾选；从未开始的新会话不显示徽标 */
+  function statusBadge(conversation) {
+    var running = isConversationRunning(conversation.id);
+    var hasHistory = conversation.messageCount === undefined
+      || Number(conversation.messageCount) > 0
+      || (state.conversationId === conversation.id && state.messages.length > 0);
+    if (!running && !hasHistory) return null;
+    var wrap = doc.createElement('span');
+    wrap.className = 'conv-status';
+    wrap.setAttribute('data-status', running ? 'running' : 'done');
+    var label = running ? '解题进行中' : '任务已结束';
+    wrap.title = label;
+    wrap.setAttribute('aria-label', label);
+    var icon = doc.createElement('span');
+    icon.className = 'conv-status-icon';
+    wrap.appendChild(icon);
+    return wrap;
+  }
+
+  var TASKS_POLL_MS = 2000;
+  /** 全局任务概览轮询：驱动所有会话卡片徽标与跨会话 FLAG 系统提醒 */
+  function syncTasksOverview() {
+    return CTFA.api.request('/api/tasks/overview').then(function (res) {
+      if (!res) return;
+      var active = Array.isArray(res.activeConversationIds) ? res.activeConversationIds : [];
+      var changed = active.length !== state.activeConversationIds.length
+        || active.some(function (id) { return state.activeConversationIds.indexOf(id) < 0; });
+      if (changed) {
+        state.activeConversationIds = active;
+        renderConversations();
+      }
+      var flags = Array.isArray(res.recentFlags) ? res.recentFlags : [];
+      if (!state.tasksSeeded) {
+        state.tasksSeeded = true;
+        if (CTFA.notify && CTFA.notify.seed) {
+          CTFA.notify.seed(flags.map(function (f) { return f.id; }));
+        }
+      } else if (CTFA.notify && CTFA.notify.flag) {
+        flags.slice().reverse().forEach(function (f) {
+          CTFA.notify.flag({
+            id: f.id,
+            value: f.value,
+            conversationId: f.conversationId
+          });
+        });
+      }
+    }).catch(function () { /* 单个轮询失败静默，下一轮重试 */ });
+  }
+
+  function startTasksPolling() {
+    if (state.tasksTimer) return;
+    syncTasksOverview();
+    state.tasksTimer = global.setInterval(function () {
+      if (doc.visibilityState === 'visible') syncTasksOverview();
+    }, TASKS_POLL_MS);
+  }
+
+  /** SSE 捕获 FLAG 时立即弹系统通知（与轮询按 flagId / 8 秒窗口去重） */
+  function handleFlagCaptured(d) {
+    if (!CTFA.notify || typeof CTFA.notify.flag !== 'function') return;
+    d = d || {};
+    var value = String(d.value || '');
+    if (!value && typeof d.message === 'string') {
+      var m = d.message.match(/(flag\{[^}]+\}|[A-Za-z0-9_]{2,32}\{[^}\n]{1,256}\})/);
+      value = m ? m[1] : '';
+    }
+    if (!value && d.result && typeof d.result === 'object') value = String(d.result.flag || '');
+    if (!value) return;
+    CTFA.notify.flag({
+      id: d.flagId || '',
+      value: value,
+      conversationId: d.conversationId || state.conversationId || ''
+    });
   }
 
   /** 一个项目分组（可折叠） */
@@ -369,8 +454,40 @@
     renderWriteup();
   }
 
+  function renderSessionExport() {
+    if (!refs.exportBadge || !refs.exportDownload) return;
+    var cid = state.conversationId;
+    refs.exportDownload.disabled = !cid;
+    refs.exportFilename.disabled = !cid;
+    if (!cid) {
+      refs.exportBadge.textContent = '未选择';
+      refs.exportBadge.className = 'badge badge-chip';
+      refs.exportMeta.textContent = '选择会话后可导出 JSONL';
+      if (refs.exportFilename) refs.exportFilename.placeholder = '留空则按当前会话 ID 命名';
+    } else {
+      refs.exportBadge.textContent = '可导出';
+      refs.exportBadge.className = 'badge badge-on';
+      refs.exportMeta.textContent = '文件名留空将保存为 ' + cid + '.jsonl';
+      if (refs.exportFilename) refs.exportFilename.placeholder = cid + '.jsonl';
+    }
+  }
+
+  function downloadSessionExport() {
+    if (!state.conversationId) return;
+    var name = refs.exportFilename ? refs.exportFilename.value : '';
+    var url = CTFA.api.sessionExportUrl(state.conversationId, name);
+    var a = doc.createElement('a');
+    a.href = url;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    doc.body.appendChild(a);
+    a.click();
+    doc.body.removeChild(a);
+  }
+
   function renderWriteup() {
     if (!refs.wpMeta || !refs.wpBadge) return;
+    renderSessionExport();
     var w = state.writeup;
     var available = !!(w && w.available);
     var canDownload = available && !!state.conversationId;
@@ -516,6 +633,7 @@
       var conversation = (res && res.conversation) || {};
       if (!conversation.id) return '';
       state.conversationId = conversation.id;
+      renderSessionExport();
       if (CTFA.attachments) CTFA.attachments.setConversation(conversation.id);
       if (CTFA.hitl && typeof CTFA.hitl.loadReviewer === 'function') CTFA.hitl.loadReviewer();
       setRoute('/c/' + encodeURIComponent(conversation.id), true);
@@ -1070,6 +1188,10 @@
     state.running = true;
     state.cancelled = false;
     state.runId = null;
+    if (state.conversationId && state.activeConversationIds.indexOf(state.conversationId) < 0) {
+      state.activeConversationIds = state.activeConversationIds.concat([state.conversationId]);
+      renderConversations();
+    }
     state.toolCards = {};
     state.todos = [];
     state.usage = { modelCalls: 0, promptTokens: 0, completionTokens: 0 };
@@ -1089,6 +1211,11 @@
     state.controller = null;
     state.runId = null;
     state.queuedCount = 0;
+    if (state.conversationId) {
+      state.activeConversationIds = state.activeConversationIds.filter(function (id) {
+        return id !== state.conversationId;
+      });
+    }
     renderRunStatus();
     CTFA.timeline.finishRun(stateText, tone);
     // 收尾清扫：结果回执丢失的工具卡不再永远旋转
@@ -1123,6 +1250,7 @@
         if (!conversation.id) throw new Error('后端未返回会话 ID');
         await loadConversations();
         state.conversationId = conversation.id;
+        renderSessionExport();
         if (CTFA.models) CTFA.models.setConversation(conversation);
         if (CTFA.attachments) CTFA.attachments.setConversation(conversation.id);
       }
@@ -1331,6 +1459,7 @@
         d = d || {};
         if (d.conversationId) {
           state.conversationId = d.conversationId;
+          renderSessionExport();
           if (CTFA.attachments) CTFA.attachments.setConversation(d.conversationId);
           setRoute('/c/' + encodeURIComponent(d.conversationId), true);
           setRoute('/chat', true);
@@ -1397,6 +1526,9 @@
       progress: function (d) {
         d = d || {};
         CTFA.timeline.setProgress(d.stage, d.message, d.iteration);
+        if ((d.stage === 'flag' && d.validated) || (d.stage === 'flag_submitted' && d.value)) {
+          handleFlagCaptured(d);
+        }
       },
       planning: function (d) {
         CTFA.timeline.appendPlanning((d && d.content) || '');
@@ -1437,8 +1569,11 @@
         rec.persistedFile = d.persistedFile;
         rec.status = d.isError ? 'error' : 'ok';
         CTFA.timeline.setToolResult(d);
-        // flag_submit 成功后自动刷新 flag 列表
-        if (d.name === 'flag_submit' && !d.isError) loadFlags();
+        // flag_submit 成功后自动刷新 flag 列表并弹系统提醒
+        if (d.name === 'flag_submit' && !d.isError) {
+          loadFlags();
+          handleFlagCaptured({ result: d.result, conversationId: state.conversationId });
+        }
         // report_generate 生成 writeup 后自动刷新 WP 面板
         if (d.name === 'report_generate' && !d.isError) loadWriteup();
       },
@@ -1494,7 +1629,10 @@
       },
       done: function (d) {
         d = d || {};
-        if (d.conversationId && !state.conversationId) state.conversationId = d.conversationId;
+        if (d.conversationId && !state.conversationId) {
+          state.conversationId = d.conversationId;
+          renderSessionExport();
+        }
         // 会话级事件流是长驻的：运行结束统一走 finishLocalRun（task_done 会再次幂等收尾）
         finishLocalRun(state.cancelled ? '已取消' : '已完成', state.cancelled ? 'warn' : 'ok');
       },
@@ -1595,6 +1733,9 @@
     // WP 下载（Markdown / Word）
     if (refs.wpMd) refs.wpMd.addEventListener('click', function () { downloadWriteup('md'); });
     if (refs.wpDocx) refs.wpDocx.addEventListener('click', function () { downloadWriteup('docx'); });
+
+    // 会话导出（JSONL）
+    if (refs.exportDownload) refs.exportDownload.addEventListener('click', downloadSessionExport);
 
     // facts 搜索
     refs.factSearch.addEventListener('input', function () {
@@ -1808,6 +1949,10 @@
       wpMd: $('wp-download-md'),
       wpDocx: $('wp-download-docx'),
       wpPreview: $('wp-preview'),
+      exportBadge: $('export-badge'),
+      exportMeta: $('export-meta'),
+      exportFilename: $('export-filename'),
+      exportDownload: $('export-download'),
       timeline: $('timeline'),
       tlInner: $('tl-inner'),
       scrollBottom: $('scroll-bottom'),
@@ -1929,8 +2074,22 @@
     loadFacts();
     loadFlags();
     loadWriteup();
+    startTasksPolling();
+
+    // 首次用户交互时申请系统通知权限（浏览器要求用户手势）
+    if (CTFA.notify && typeof CTFA.notify.requestPermission === 'function') {
+      doc.addEventListener('click', function oncePermission() {
+        doc.removeEventListener('click', oncePermission);
+        CTFA.notify.requestPermission();
+      }, { once: true });
+      global.addEventListener('ctfa:open-conversation', function (evt) {
+        var cid = evt && evt.detail && evt.detail.conversationId;
+        if (cid) openConversation(cid);
+      });
+    }
 
     // 供调试与扩展使用（在控制台可直接查看状态）
+    CTFA.app = { state: state };
     CTFA.state = state;
     CTFA.refs = refs;
     CTFA.reload = function () { refs.btnRefresh.click(); };

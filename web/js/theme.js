@@ -2,11 +2,12 @@
  * theme.js — 主题系统（U1）
  * ----------------------------------------------------------------------------
  * 两套主题：
- *   light  明亮（默认，与登录页默认主题一致）
- *   dark   暗色
+ *   dark   暗色（默认，与登录页默认主题一致）
+ *   light  明亮
  * 约定：
  *   - 颜色唯一来源是 css/style.css 里的设计变量，本文件只切换 <html data-theme>；
- *   - 选择持久化在 localStorage['ctfa.theme']；
+ *   - 选择持久化在 localStorage['ctfa.theme']，并同步到 'excalibur.login.theme'
+ *     供登录页读取，保证退出登录或会话过期回到登录页时主题仍然一致；
  *   - 切换即时生效，无需刷新。
  * 为了避免首屏闪白/闪暗，index.html 的 <head> 里有一小段内联脚本先行设置属性。
  * ========================================================================== */
@@ -17,18 +18,20 @@
   var doc = global.document;
 
   var KEY = 'ctfa.theme';
+  var LOGIN_KEY = 'excalibur.login.theme';
   var THEMES = ['light', 'dark'];
   var LABELS = { light: '明亮', dark: '暗色' };
-  var DEFAULT_THEME = 'light';
+  var DEFAULT_THEME = 'dark';
 
-  /** 默认明亮，与登录页默认主题一致；不因系统暗色覆盖登录时选择的主题。 */
+  /** 默认暗色，与登录页默认主题一致；不因系统明暗覆盖用户已选主题。 */
   function systemTheme() {
     return DEFAULT_THEME;
   }
 
   function stored() {
     try {
-      var value = global.localStorage.getItem(KEY);
+      var value = global.localStorage.getItem(KEY)
+        || global.localStorage.getItem(LOGIN_KEY);
       return THEMES.indexOf(value) >= 0 ? value : null;
     } catch (err) {
       return null;
@@ -48,7 +51,10 @@
       meta.setAttribute('content', name === 'light' ? 'light' : 'dark');
     }
     if (persist) {
-      try { global.localStorage.setItem(KEY, name); } catch (err) { /* ignore */ }
+      try {
+        global.localStorage.setItem(KEY, name);
+        global.localStorage.setItem(LOGIN_KEY, name);
+      } catch (err) { /* ignore */ }
     }
     renderSwitcher();
     return name;

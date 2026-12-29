@@ -34,7 +34,7 @@
 
   var REVIEWERS = [
     ['human', '人工审查（逐条确认）'],
-    ['audit_agent', 'Agent 快速审查（自动裁决）'],
+    ['audit_agent', 'AI 快速审查（自动裁决）'],
     ['none', '完全访问（不审查）']
   ];
 

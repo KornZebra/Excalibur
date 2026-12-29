@@ -21,9 +21,11 @@
   /* ------------------------------- 常量配置 ------------------------------- */
 
   var SCROLL_NEAR_BOTTOM = 80;   // 距底部 80px 内视为「贴底」
-  var MD_RENDER_INTERVAL = 70;   // Markdown 目标的重绘节流（ms）
+  var MD_RENDER_INTERVAL = 32;   // Markdown 目标的重绘节流（ms，约 30fps；增量渲染后单次成本只与新增内容有关）
   var TRUNCATE_CHARS = 2600;     // 工具输出超过该字符数折叠显示
   var TRUNCATE_LINES = 40;       // 工具输出超过该行数折叠显示
+  var FOLLOW_MAX_STEP = 480;     // 贴底跟随单帧最大追赶距离（px）：远距离也平滑滚动，不瞬移
+  var FOLLOW_EASE = 0.42;        // 贴底跟随缓动系数：每帧追剩余距离的比例（越小越柔）
 
   var TOOL_STATE = {
     'running': { icon: '◐', text: '运行中' },
@@ -41,9 +43,10 @@
     inner: null,          // 时间线内容容器
     host: null,           // 当前 assistant 卡片的 .msg-blocks（工具/思考等块挂这里）
     bodyEl: null,         // 当前 assistant 卡片的 .msg-body（最终 Markdown）
-    thinking: null,       // { wrap, bodyEl, buf, headEl }
-    planning: null,       // { wrap, bodyEl, buf }
-    response: null,       // { el, buf, kind:'md' }
+    thinking: null,       // { wrap, bodyEl, el, buf, applied, headEl, innerPinned }
+    planning: null,       // { wrap, bodyEl, el, buf, kind:'md' }
+    response: null,       // 当前轮正文流目标（stream-md）
+    responses: [],        // 本轮助手卡片内已创建的正文块（finalize 去重用）
     agentGroups: {},      // agentName -> group
     pendingTaskGroups: [],// 由 task 工具调用创建、尚未绑定子代理名的分组
     taskAgentAlias: {},   // toolCallId -> agentName
@@ -51,7 +54,11 @@
     dirty: [],            // 待刷新目标队列
     raf: 0,
     lastMdRender: 0,
-    userScrolledUp: false,
+    // ---- 滚动跟随状态 ----
+    pinned: true,         // 是否贴底跟随（用户手动上滚后置 false，回到底部后恢复）
+    followRaf: 0,         // 贴底跟随的 rAF 句柄
+    autoTop: -1,          // 最近一次由程序写入的 scrollTop（用于区分用户滚动）
+    ro: null,             // ResizeObserver：内容/容器尺寸变化时重新贴底
     hitl: null,           // 当前审批弹窗
     runActive: false
   };
@@ -84,7 +91,8 @@
     prompts: [],       // 每轮用户消息摘要
     responses: [],     // 每轮首条 assistant 回复摘要
     count: 0, active: -1,
-    raf: 0, pointerInside: false, previewIdx: -1
+    raf: 0, pointerInside: false, previewIdx: -1,
+    lastTop: '', lastH: ''   // 样式写入缓存：值未变时不重复写 style，避免每帧强制重排
   };
 
   function ensureRail() {
@@ -135,6 +143,8 @@
     rail.active = -1;
     rail.previewIdx = -1;
     rail.pointerInside = false;
+    rail.lastTop = '';
+    rail.lastH = '';
     if (rail.raf) { global.cancelAnimationFrame(rail.raf); rail.raf = 0; }
     if (rail.marksBox) rail.marksBox.textContent = '';
     if (rail.preview) rail.preview.hidden = true;
@@ -168,6 +178,9 @@
     var target = global.document.getElementById('chat-turn-' + idx);
     var box = refs.timeline;
     if (target && box) {
+      // 跳转是用户主动离开底部：解除贴底，避免后续内容增长把视图拉回底部
+      view.pinned = false;
+      updateScrollButton();
       var delta = target.getBoundingClientRect().top - box.getBoundingClientRect().top;
       box.scrollTo({ top: box.scrollTop + delta - 8, behavior: 'smooth' });
     }
@@ -270,8 +283,11 @@
     var natural = railNaturalHeight();
     var band = refs.timeline ? refs.timeline.clientHeight : 600;
     var h = Math.max(2, Math.min(natural, band - 64, RAIL_MAX_H));  // 与 DSH min() 对齐，仅防 0
-    rail.frame.style.height = h + 'px';
-    rail.frame.style.maxHeight = h + 'px';
+    var px = h + 'px';
+    if (rail.lastH === px) return;
+    rail.lastH = px;
+    rail.frame.style.height = px;
+    rail.frame.style.maxHeight = px;
   }
 
   /** 把轨道定位到「当前视口中部」（内容坐标 = scrollTop + 视口中心）。 */
@@ -283,7 +299,11 @@
     // 直接取视口中心（内容坐标）；h/2+12 兜底防 frame 顶溢出容器
     var h = rail.frame.offsetHeight || 0;
     var top = box.scrollTop + Math.max(box.clientHeight / 2, h / 2 + 12);
-    rail.host.style.top = top + 'px';
+    var px = Math.round(top) + 'px';
+    if (rail.lastTop !== px) {
+      rail.lastTop = px;
+      rail.host.style.top = px;
+    }
   }
 
   /** DSH：active mark 离开 scroller 视口（含渐隐带余量）时平滑居中；
@@ -347,31 +367,97 @@
 
   function scrollEl() { return refs.timeline; }
 
+  function maxScrollTop(box) {
+    return Math.max(0, box.scrollHeight - box.clientHeight);
+  }
+
   function isNearBottom() {
     var box = scrollEl();
     if (!box) return true;
-    return box.scrollHeight - box.scrollTop - box.clientHeight <= SCROLL_NEAR_BOTTOM;
+    return maxScrollTop(box) - box.scrollTop <= SCROLL_NEAR_BOTTOM;
   }
 
-  function autoScroll(force) {
+  /** 立即贴底（无动画）：初始化、切换会话、发送消息等「必须到最底」的场景 */
+  function snapToBottom() {
     var box = scrollEl();
     if (!box) return;
-    if (force) view.userScrolledUp = false;
-    if (view.userScrolledUp) { updateScrollButton(); return; }
-    box.scrollTop = box.scrollHeight;
+    box.scrollTop = maxScrollTop(box);
+    view.autoTop = box.scrollTop;
+  }
+
+  /**
+   * 贴底跟随：rAF 驱动的缓动滚动。
+   *
+   * 不用 CSS `scroll-behavior: smooth` / `scrollTo({behavior:'smooth'})` 做持续跟随：
+   * 每次内容增长都会重置平滑动画，滚动位置追不上内容；期间触发的 scroll 事件还会被
+   * 误判为「用户上滚」而停止跟随。这里由 rAF 逐帧向目标逼近（指数缓动 + 单帧上限），
+   * 无论输出多快、内容多少，视觉上都是连续平滑地跟随到底部。
+   */
+  function scheduleFollow() {
+    if (!view.pinned) { updateScrollButton(); return; }
+    if (view.followRaf) return;
+    view.followRaf = global.requestAnimationFrame(followTick);
+  }
+
+  function followTick() {
+    view.followRaf = 0;
+    var box = scrollEl();
+    if (!box || !view.pinned) { updateScrollButton(); return; }
+    var target = maxScrollTop(box);
+    var cur = box.scrollTop;
+    var diff = target - cur;
+    if (diff <= 0.5) return;
+    var step = diff > FOLLOW_MAX_STEP ? FOLLOW_MAX_STEP : Math.max(2, diff * FOLLOW_EASE);
+    box.scrollTop = Math.min(target, cur + step);
+    view.autoTop = box.scrollTop;
+    if (target - box.scrollTop > 0.5) {
+      view.followRaf = global.requestAnimationFrame(followTick);
+    }
+  }
+
+  /** 兼容旧调用：force=true 立即钉底并跳到底部；否则仅在贴底状态下调度平滑跟随 */
+  function autoScroll(force) {
+    if (force) {
+      view.pinned = true;
+      updateScrollButton();
+      if (view.followRaf) { global.cancelAnimationFrame(view.followRaf); view.followRaf = 0; }
+      snapToBottom();
+    } else {
+      scheduleFollow();
+    }
+  }
+
+  /** 回到底部按钮：重新钉住并平滑滑到底部（由 followTick 缓动完成） */
+  function scrollToBottomSmooth() {
+    view.pinned = true;
     updateScrollButton();
+    scheduleFollow();
   }
 
   function updateScrollButton() {
     if (!refs.scrollBottom) return;
-    if (view.userScrolledUp) refs.scrollBottom.removeAttribute('hidden');
+    if (!view.pinned) refs.scrollBottom.removeAttribute('hidden');
     else refs.scrollBottom.setAttribute('hidden', '');
   }
 
   function onScroll() {
-    view.userScrolledUp = !isNearBottom();
+    var box = scrollEl();
+    if (!box) return;
+    // 程序写入的滚动（贴底跟随/跳底）不参与「用户上滚」判定；其余滚动视为用户操作
+    if (view.autoTop < 0 || Math.abs(box.scrollTop - view.autoTop) > 1.5) {
+      view.pinned = isNearBottom();
+      if (view.pinned) scheduleFollow();
+    }
     updateScrollButton();
     updateActiveTurn();
+  }
+
+  /** 滚轮向上：立即解除贴底（不等 scroll 事件），避免下一帧内容增长把视图拉回底部 */
+  function onWheel(evt) {
+    if (evt && evt.deltaY < 0 && view.pinned) {
+      view.pinned = false;
+      updateScrollButton();
+    }
   }
 
   /* --------------------------- 流式增量刷新调度 --------------------------- */
@@ -389,10 +475,58 @@
     view.raf = global.requestAnimationFrame(flushDirty);
   }
 
+  /** 流式 Markdown 目标：稳定前缀一次性渲染并固定，只重绘未完成的尾部块 */
+  function makeStreamMdTarget(box) {
+    var stable = el('div', 'md-stable');
+    var tail = el('div', 'md-tail');
+    box.appendChild(stable);
+    box.appendChild(tail);
+    return {
+      el: box, buf: '', kind: 'stream-md', committed: 0,
+      stableEl: stable, tailEl: tail, tailHtml: ''
+    };
+  }
+
+  function applyStreamMd(t) {
+    if (CTFA.markdown && CTFA.markdown.stableLength) {
+      // 只扫描未定稿的尾部（已定稿前缀之前必在围栏外，可安全续扫），O(尾部长) 而非 O(全文)
+      var rest = t.buf.slice(t.committed);
+      var rel = CTFA.markdown.stableLength(rest);
+      if (rel > 0) {
+        var html = mdRender(rest.slice(0, rel));
+        if (html) t.stableEl.insertAdjacentHTML('beforeend', html);
+        t.committed += rel;
+      }
+    }
+    var tail = t.buf.slice(t.committed);
+    var tailHtml = tail ? mdRender(tail) : '';
+    if (tailHtml !== t.tailHtml) {
+      t.tailEl.innerHTML = tailHtml;
+      t.tailHtml = tailHtml;
+    }
+  }
+
+  /** 思考文本内部滚动跟随（思考框有 max-height，超出后可滚动） */
+  function followInnerScroll(t) {
+    var box = t.el;
+    if (!box || !box.isConnected || box.clientHeight <= 0) return;
+    if (box.scrollHeight - box.clientHeight <= 1) return;
+    if (t.innerPinned === false) return;
+    box.scrollTop = box.scrollHeight;
+    t.innerTop = box.scrollTop;
+  }
+
   function applyTarget(t) {
     if (!t || !t.el) return;
-    if (t.kind === 'md') t.el.innerHTML = mdRender(t.buf);
-    else t.el.textContent = t.buf;
+    if (t.kind === 'stream-md') { applyStreamMd(t); return; }
+    if (t.kind === 'md') { t.el.innerHTML = mdRender(t.buf); return; }
+    // 纯文本：增量追加（appendChild 文本节点），避免每帧整段重设 textContent 的 O(n) 重排
+    var applied = t.applied || 0;
+    if (t.buf.length > applied) {
+      t.el.appendChild(global.document.createTextNode(t.buf.slice(applied)));
+      t.applied = t.buf.length;
+      if (t.followScroll) followInnerScroll(t);
+    }
   }
 
   /** rAF 批量刷新：Markdown 目标做时间节流，未到时间的留到下一帧 */
@@ -403,13 +537,13 @@
     var rest = [];
     for (var i = 0; i < list.length; i++) {
       var t = list[i];
-      if (t.kind === 'md' && !due) { rest.push(t); continue; }
+      if ((t.kind === 'md' || t.kind === 'stream-md') && !due) { rest.push(t); continue; }
       applyTarget(t);
     }
     if (due) view.lastMdRender = Date.now();
     view.dirty = rest;
     if (rest.length) schedule();
-    autoScroll(false);
+    scheduleFollow();
   }
 
   /** 立即冲刷（用于收尾，保证最后一段文本完整上屏） */
@@ -528,8 +662,12 @@
 
   function setAgentState(text, tone) {
     if (!view.stateEl) return;
-    view.stateEl.textContent = text || '';
-    view.stateEl.setAttribute('data-tone', tone || '');
+    var nextText = text || '';
+    var nextTone = tone || '';
+    // 高频流式事件会反复设置同一状态：值没变就不写 DOM（避免每帧无意义的重排）
+    if (view.stateEl.textContent === nextText && (view.stateEl.getAttribute('data-tone') || '') === nextTone) return;
+    view.stateEl.textContent = nextText;
+    view.stateEl.setAttribute('data-tone', nextTone);
   }
 
   /* ------------------------------ 思考 / 规划 ------------------------------ */
@@ -559,12 +697,48 @@
       var open = wrap.classList.toggle('open');
       head.setAttribute('aria-expanded', open ? 'true' : 'false');
       head.querySelector('.block-caret').textContent = open ? '▾' : '▸';
+      if (open) followInnerScroll(view.thinking || { el: pre, innerPinned: true });
     });
+
+    // 思考框内部滚动：默认跟随到底；用户手动上滚后暂停跟随，回到底部后恢复
+    pre.addEventListener('scroll', function () {
+      var t = view.thinking;
+      if (!t || t.el !== pre) return;
+      if (pre.scrollTop < (t.innerTop || 0) - 1) { t.innerPinned = false; return; }
+      t.innerPinned = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) <= 24;
+    }, { passive: true });
 
     view.host.appendChild(wrap);
     // 注意：el 必须指向真正的渲染容器，否则 queueDelta/applyTarget 会因缺 el 而丢弃思考文本。
-    view.thinking = { wrap: wrap, headEl: head, titleEl: title, bodyEl: pre, el: pre, buf: '', kind: 'text' };
+    view.thinking = {
+      wrap: wrap, headEl: head, titleEl: title, bodyEl: pre, el: pre,
+      buf: '', applied: 0, kind: 'text',
+      followScroll: true, innerPinned: true, innerTop: 0
+    };
     return view.thinking;
+  }
+
+  /** 历史消息的思考过程块（与实时思考块同结构，默认折叠，可展开查看完整内容）。 */
+  function makeHistoryThinking(text) {
+    var wrap = el('section', 'block block-thinking');
+    var head = el('button', 'block-head');
+    head.setAttribute('type', 'button');
+    head.setAttribute('aria-expanded', 'false');
+    head.appendChild(el('span', 'block-icon', '💭'));
+    head.appendChild(el('span', 'block-title', '思考过程'));
+    head.appendChild(el('span', 'block-caret', '▸'));
+    var body = el('div', 'block-body');
+    var pre = el('div', 'thinking-text');
+    pre.textContent = String(text || '');
+    body.appendChild(pre);
+    wrap.appendChild(head);
+    wrap.appendChild(body);
+    head.addEventListener('click', function () {
+      var open = wrap.classList.toggle('open');
+      head.setAttribute('aria-expanded', open ? 'true' : 'false');
+      head.querySelector('.block-caret').textContent = open ? '▾' : '▸';
+    });
+    return wrap;
   }
 
   function appendThinking(delta) {
@@ -581,10 +755,14 @@
     t.titleEl.textContent = doneText || ('思考过程（' + t.buf.length + ' 字）');
     t.wrap.querySelector('.dots').textContent = '';
     view.thinking = null;
+    scheduleFollow();
   }
 
   function appendPlanning(text) {
     ensureHost();
+    var content = String(text || '');
+    // 该轮正文已通过 response_delta 流式渲染（同一份内容）→ 不再重复画一个「规划」块
+    if (view.response && (view.response.buf || '').trim() === content.trim()) return;
     if (!view.planning || !view.planning.wrap.isConnected) {
       var wrap = el('section', 'block block-planning');
       var head = el('button', 'block-head');
@@ -603,57 +781,75 @@
         head.querySelector('.block-caret').textContent = open ? '▾' : '▸';
       });
       view.host.appendChild(wrap);
-      view.planning = { wrap: wrap, bodyEl: inner, buf: '', kind: 'md' };
+      view.planning = { wrap: wrap, bodyEl: inner, el: inner, buf: '', kind: 'md' };
     }
     // planning 事件为整块内容，直接覆盖
-    view.planning.buf = String(text || '');
+    view.planning.buf = content;
     if (view.planning.buf) {
-      view.planning.el = view.planning.bodyEl;
       if (view.dirty.indexOf(view.planning) === -1) view.dirty.push(view.planning);
       schedule();
+      scheduleFollow();
     }
   }
 
   /* -------------------------------- 正文流 -------------------------------- */
 
+  /** 新建一块正文流目标（每一轮模型输出各自成块，按时间顺序排列在助手卡片里） */
+  function newResponseBox() {
+    ensureHost();
+    var box = el('div', 'md stream-response');
+    view.host.appendChild(box);
+    var target = makeStreamMdTarget(box);
+    view.response = target;
+    view.responses.push(target);
+    return target;
+  }
+
+  /** response_start：结束本轮思考、关闭上一轮正文目标；首个 delta 到达时才创建新块 */
   function beginResponse() {
     ensureHost();
     if (view.thinking) endThinking();
-    if (!view.response || !view.response.el.isConnected) {
-      var box = el('div', 'md stream-response');
-      view.host.appendChild(box);
-      view.response = { el: box, buf: '', kind: 'md' };
-    }
+    view.response = null;   // 上一轮正文块保留在原位；新一轮由 appendResponse 另起新块
+    view.planning = null;   // 下一轮的规划块（如有）也另起，避免旧块原地被改写
     setAgentState('生成回复', 'running');
-    return view.response;
+    return null;
   }
 
   function appendResponse(delta) {
-    var target = view.response && view.response.el.isConnected ? view.response : beginResponse();
-    queueDelta(target, delta);
+    if (!view.response || !view.response.el.isConnected) {
+      if (view.thinking) endThinking();
+      newResponseBox();
+    }
+    queueDelta(view.response, delta);
   }
 
-  /** 最终完整回复（response 事件）：以权威内容覆盖流式缓冲 */
+  /** 最终完整回复（response 事件）：以权威内容整段渲染，收口增量容器 */
   function finalizeResponse(content) {
     flushNow();
     content = sanitizePathText(content);
     if (typeof content === 'string' && content) {
-      // 流式内容与最终内容一致时无需重绘；不一致则以最终内容为准
-      if (!view.response || view.response.buf !== content) {
-        if (!view.response || !view.response.el.isConnected) {
-          ensureHost();
-          var box = el('div', 'md stream-response');
-          view.host.appendChild(box);
-          view.response = { el: box, buf: '', kind: 'md' };
-        }
-        view.response.buf = content;
-        applyTarget(view.response);
+      var last = view.response && view.response.el.isConnected ? view.response : null;
+      function norm(s) { return sanitizePathText(String(s || '')).trim(); }
+      var target = content.trim();
+      // 流式内容与最终内容一致 → 只把最后一块做权威整段渲染；已在此前某轮渲染过 → 不重复追加
+      var already = view.responses.some(function (r) {
+        return r && r.el && r.el.isConnected && norm(r.buf) === target;
+      });
+      if (!already) {
+        if (!last) last = newResponseBox();
+        last.buf = content;
+        last.kind = 'md';
+        last.el.innerHTML = mdRender(content);
+      } else if (last && norm(last.buf) === target) {
+        last.buf = content;
+        last.kind = 'md';
+        last.el.innerHTML = mdRender(content);
       }
       if (view.bodyEl) view.bodyEl.innerHTML = '';
     }
     setAgentState('已完成', 'ok');
     flushNow();
-    autoScroll(false);
+    scheduleFollow();
   }
 
   /* ------------------------------ 子代理分组 ------------------------------ */
@@ -693,7 +889,7 @@
       nameEl: nameEl,
       stateEl: state,
       toolsEl: tools,
-      stream: { el: stream, buf: '', kind: 'md' }
+      stream: makeStreamMdTarget(stream)
     };
     view.agentGroups[name] = group;
     return group;
@@ -741,10 +937,12 @@
     var name = agentName || agentId || '子代理';
     var group = ensureAgentGroup(name);
     queueDelta(group.stream, delta);
-    group.stateEl.textContent = '流式输出中';
-    group.stateEl.setAttribute('data-tone', 'running');
+    if (group.stateEl.textContent !== '流式输出中') {
+      group.stateEl.textContent = '流式输出中';
+      group.stateEl.setAttribute('data-tone', 'running');
+    }
     setAgentState('子代理运行中', 'running');
-    autoScroll(false);
+    scheduleFollow();
   }
 
   function settleAgentGroups() {
@@ -976,7 +1174,7 @@
       var taskCard = createToolCard(Object.assign({}, call, { agent: group.name }));
       taskCard.el.classList.add('tool-card-task');
       view.toolCards[id] = taskCard;
-      autoScroll(false);
+      scheduleFollow();
       return taskCard;
     }
 
@@ -993,7 +1191,7 @@
         card.agentEl.textContent = '◈ ' + call.agent;
       }
     }
-    autoScroll(false);
+    scheduleFollow();
     return card;
   }
 
@@ -1033,7 +1231,7 @@
       card.metaRow.appendChild(el('code', 'meta-code', CTFA.api.displayPath(card.persistedFile)));
     }
 
-    autoScroll(false);
+    scheduleFollow();
     return card;
   }
 
@@ -1053,6 +1251,7 @@
     if (!list.length) {
       refs.todoBar.setAttribute('hidden', '');
       refs.todoBar.textContent = '';
+      scheduleFollow();
       return;
     }
     refs.todoBar.removeAttribute('hidden');
@@ -1087,7 +1286,9 @@
     toggle.addEventListener('click', function () {
       var collapsed = refs.todoBar.classList.toggle('collapsed');
       toggle.textContent = collapsed ? '展开' : '折叠';
+      scheduleFollow();
     });
+    scheduleFollow();
   }
 
   /* ------------------------------ 进度 / 用量 ------------------------------ */
@@ -1098,14 +1299,21 @@
     if (iteration) bits.push('第 ' + iteration + ' 轮');
     if (stage) bits.push(stage);
     if (message) bits.push(message);
-    refs.progressEl.textContent = bits.join(' · ');
-    refs.progressEl.removeAttribute('hidden');
+    var text = bits.join(' · ');
+    if (refs.progressEl.textContent !== text || refs.progressEl.hasAttribute('hidden')) {
+      refs.progressEl.textContent = text;
+      refs.progressEl.removeAttribute('hidden');
+      scheduleFollow();
+    }
   }
 
   function clearProgress() {
     if (!refs.progressEl) return;
-    refs.progressEl.textContent = '';
-    refs.progressEl.setAttribute('hidden', '');
+    if (!refs.progressEl.hasAttribute('hidden')) {
+      refs.progressEl.textContent = '';
+      refs.progressEl.setAttribute('hidden', '');
+      scheduleFollow();
+    }
   }
 
   function renderUsage(usage) {
@@ -1119,7 +1327,11 @@
 
   /* ------------------------------- 历史消息 ------------------------------- */
 
-  function renderHistory(messages) {
+  function renderHistory(messages, opts) {
+    opts = opts || {};
+    var box = scrollEl();
+    var wasPinned = view.pinned;
+    var prevTop = box ? box.scrollTop : 0;
     clear();
     var list = Array.isArray(messages) ? messages : [];
     // 工具结果索引：role=tool 消息携带 tool_call_id，与 assistant 的 toolCalls[id] 一一对应。
@@ -1174,6 +1386,8 @@
         }
         var text = sanitizePathText(msg.content || '');
         if (text) made.body.innerHTML = mdRender(text);
+        var reasoning = String(msg.reasoning || '');
+        if (reasoning) made.blocks.appendChild(makeHistoryThinking(reasoning));
         var calls = Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
         calls.forEach(function (tc) {
           var histId = tc.id || tc.toolCallId || ('hist-' + Math.random().toString(36).slice(2));
@@ -1241,7 +1455,15 @@
     });
     if (!list.length) showEmpty();
     sweepRunningCards();
-    autoScroll(true);
+    if (opts.preserveView && !wasPinned) {
+      // 运行结束用历史重绘（极简窗收尾）：用户正在上翻阅读时保持原位置，不强行拉回底部
+      var back = scrollEl();
+      if (back) { back.scrollTop = prevTop; view.autoTop = back.scrollTop; }
+      view.pinned = false;
+      updateScrollButton();
+    } else {
+      autoScroll(true);
+    }
   }
 
   /** 收尾清扫：把仍处于"运行中"的工具卡翻成"已结束"。
@@ -1291,7 +1513,7 @@
     view.host.appendChild(box);
     setAgentState('出错', 'error');
     notice(String(message || '未知错误'), 'error');
-    autoScroll(false);
+    scheduleFollow();
   }
 
   /* ------------------------------ HITL 审批弹窗 ------------------------------ */
@@ -1312,7 +1534,7 @@
 
     var row = el('div', 'hitl-auto-row');
     var icon = decidedBy === 'audit_agent' ? '🤖' : (decidedBy === 'policy' ? '⚡' : '✓');
-    var label = decidedBy === 'audit_agent' ? 'Agent 审计'
+    var label = decidedBy === 'audit_agent' ? 'AI 审计'
       : (decidedBy === 'policy' ? '完全访问' : '白名单免审');
     row.appendChild(el('span', 'hitl-auto-icon', icon));
     row.appendChild(el('span', 'hitl-auto-label', label));
@@ -1337,7 +1559,7 @@
     }
 
     view.host.appendChild(card);
-    autoScroll(true);
+    scheduleFollow();
   }
 
   function prettyJsonText(value) {
@@ -1541,17 +1763,20 @@
    */
   function resetView() {
     if (view.raf) { global.cancelAnimationFrame(view.raf); view.raf = 0; }
+    if (view.followRaf) { global.cancelAnimationFrame(view.followRaf); view.followRaf = 0; }
     view.host = null;
     view.bodyEl = null;
     view.stateEl = null;
     view.thinking = null;
     view.planning = null;
     view.response = null;
+    view.responses = [];
     view.agentGroups = {};
     view.pendingTaskGroups = [];
     view.taskAgentAlias = {};
     view.toolCards = {};
     view.dirty = [];
+    view.autoTop = -1;
   }
 
   function clear() {
@@ -1566,7 +1791,7 @@
 
   function beginRun() {
     view.runActive = true;
-    view.userScrolledUp = false;
+    view.pinned = true;
     var empty = view.inner && view.inner.querySelector('.empty-state');
     if (empty) empty.remove();
     // 新一轮必须换一张新的助手卡。复用上一轮的 view.host 会把本轮回复
@@ -1585,23 +1810,33 @@
     clearProgress();
     view.runActive = false;
     flushNow();
-    autoScroll(false);
+    scheduleFollow();
   }
 
   function init(domRefs) {
     refs = domRefs || {};
     view.inner = refs.inner || null;
     resetView(); // 清空上一次的节点索引与流式缓冲
+    view.pinned = true;
     if (refs.timeline) {
       refs.timeline.addEventListener('scroll', onScroll, { passive: true });
+      refs.timeline.addEventListener('wheel', onWheel, { passive: true });
       ensureRail();
+    }
+    // 内容或视口尺寸变化（新块插入、Markdown 重绘、进度条/清单显示隐藏、窗口缩放）→ 贴底跟随
+    if (global.ResizeObserver) {
+      if (view.ro) view.ro.disconnect();
+      view.ro = new global.ResizeObserver(function () { scheduleFollow(); });
+      if (view.inner) view.ro.observe(view.inner);
+      if (refs.timeline) view.ro.observe(refs.timeline);
     }
     if (global.addEventListener) {
       global.addEventListener('resize', positionRail, { passive: true });
     }
     if (refs.scrollBottom) {
-      refs.scrollBottom.addEventListener('click', function () { autoScroll(true); });
+      refs.scrollBottom.addEventListener('click', function () { scrollToBottomSmooth(); });
     }
+    updateScrollButton();
     showEmpty();
   }
 
@@ -1615,6 +1850,7 @@
       try { flushNow(); } catch (err) { /* ignore */ }
       if (view.thinking) endThinking();
       view.response = null;
+      scheduleFollow();
     },
     finishRun: finishRun,
     appendUserMessage: function (text, opts) {
@@ -1692,7 +1928,7 @@
     showHitl: showHitl,
     appendAutoDecision: appendAutoDecision,
     closeHitl: closeHitl,
-    scrollToBottom: function () { autoScroll(true); },
+    scrollToBottom: function () { scrollToBottomSmooth(); },
     flush: flushNow,
     getToolCard: function (id) { return view.toolCards[id]; },
     turnRail: {

@@ -26,9 +26,10 @@ from .api import (
     routes_challenge,
     routes_competition,
     routes_config,
-    routes_models,
     routes_data,
+    routes_models,
     routes_projects,
+    routes_session_export,
     routes_stats,
     routes_steer,
     routes_writeup,
@@ -49,7 +50,7 @@ def _web_dir(config: AppConfig) -> Path:
 _AUTH_PUBLIC_EXACT = frozenset(
     {"/login", "/login.html", "/favicon.ico", "/logo.png", "/avatar-user.jpg"}
 )
-_AUTH_PUBLIC_PREFIXES = ("/api/auth/", "/css/", "/js/", "/vendor/")
+_AUTH_PUBLIC_PREFIXES = ("/api/auth/", "/css/", "/js/", "/vendor/", "/assets/")
 
 
 def _is_public_path(path: str) -> bool:
@@ -160,6 +161,7 @@ def create_app(config: AppConfig | None = None, *, approver: Any = None) -> Fast
     app.include_router(routes_data.router)
     app.include_router(routes_projects.router)
     # U14：数据看板统计（一次性聚合）
+    app.include_router(routes_session_export.router)
     app.include_router(routes_stats.router)
     # 运行中引导（Steering）：统一消息入口 / 会话事件流 / 状态 / 取消
     app.include_router(routes_steer.router)

@@ -27,6 +27,7 @@ from ..events import EventType
 from ..models.resilience import ContextOverflowError, ModelClient
 from ..models.types import ChatMessage, ModelResponse, ToolCall, ToolOutcome, Usage
 from ..scope import fact_scope
+from ..storage.attribution import infer_conversation_challenge
 from ..storage.repos import Repos, new_id
 from ..tools.context import ToolContext
 from ..tools.execution_service import ExecutionService
@@ -35,6 +36,7 @@ from ..tools.registry import ToolDefinition, ToolRegistry
 from ..tools.yaml_loader import build_argv
 from .budget import AgentBudget
 from .context import (
+    MISSING_TOOL_RESULT,
     ContextPolicy,
     build_context,
     compress_messages,
@@ -268,6 +270,20 @@ class AgentRunner:
                 hitl_reviewer=hitl_reviewer,
             )
         conversation_id = conversation["id"]
+        # 会话常先于选题创建（get_or_create 不更新已有行的 challenge_id），把绑定补写回库；
+        # 未显式传题面时，按会话标题/首条用户消息保守推断，避免新捕获的 FLAG 再次失去题目归属。
+        if challenge_id and conversation.get("challengeId") != challenge_id:
+            await self.repos.conversations.set_challenge(conversation_id, challenge_id)
+        elif not challenge_id:
+            try:
+                inferred = await infer_conversation_challenge(self.repos, conversation)
+            except Exception:  # noqa: BLE001 - 推断失败按无题目继续
+                logger.debug("会话题目推断失败：%s", conversation_id, exc_info=True)
+                inferred = None
+            if inferred:
+                challenge_id = inferred
+                await self.repos.conversations.set_challenge(conversation_id, inferred)
+                conversation = await self.repos.conversations.get(conversation_id) or conversation
         challenge = await self.repos.challenges.get(challenge_id) if challenge_id else None
 
         # U17 会话隔离：未绑定题目的会话使用**会话私有**工作区，不再共享 _default。
@@ -683,6 +699,9 @@ class AgentRunner:
                 # v13：连续只读工具攒成一批并发执行（写类/审查类保持串行）。
                 # 结果按**发起顺序**回填，tool_call_id 一一对应，模型侧语义与串行完全一致。
                 readonly_batch: list[ToolCall] = []
+                # 本轮已回填结果的 tool_call_id：取消/中断跳过剩余调用时，
+                # 必须给没执行的调用补占位 tool 结果，保持 assistant.tool_calls 成对
+                answered_ids: set[str] = set()
 
                 for tool_call in response.tool_calls:
                     if interrupt_event is not None and interrupt_event.is_set():
@@ -714,12 +733,14 @@ class AgentRunner:
                         conversation_id=conversation_id,
                         trace=trace,
                         iteration=iteration,
+                        answered_ids=answered_ids,
                     )
                     content, is_error, execution_id, persisted = await self._handle_tool_call(
                         tool_call, ctx=ctx, allowed_names=allowed_names, emit=emit, counters=counters
                     )
                     tool_message = ChatMessage.tool(tool_call.id, content, name=tool_call.name)
                     messages.append(tool_message)
+                    answered_ids.add(tool_call.id)
                     await self._save_message(conversation_id, tool_message, emit)
                     trace.append(
                         {
@@ -743,6 +764,17 @@ class AgentRunner:
                     conversation_id=conversation_id,
                     trace=trace,
                     iteration=iteration,
+                    answered_ids=answered_ids,
+                )
+                # 取消/中断会跳过剩余工具调用：为未执行的调用补占位 tool 结果并落库。
+                # 否则 assistant.tool_calls 在历史里悬空，下一轮请求接口 400
+                # （An assistant message with 'tool_calls' must be followed by tool messages）。
+                await self._append_missing_tool_results(
+                    conversation_id,
+                    response.tool_calls,
+                    answered_ids,
+                    messages=messages,
+                    emit=emit,
                 )
                 if status == "cancelled":
                     break
@@ -1103,6 +1135,7 @@ class AgentRunner:
         conversation_id: str,
         trace: list[dict[str, Any]],
         iteration: int,
+        answered_ids: set[str] | None = None,
     ) -> None:
         """并发执行攒下的只读调用，并按**发起顺序**回填（清空 batch）。
 
@@ -1155,6 +1188,8 @@ class AgentRunner:
                 content, is_error, execution_id, _persisted = item
             tool_message = ChatMessage.tool(call.id, content, name=call.name)
             messages.append(tool_message)
+            if answered_ids is not None:
+                answered_ids.add(call.id)
             await self._save_message(conversation_id, tool_message, emit)
             trace.append(
                 {
@@ -1168,6 +1203,28 @@ class AgentRunner:
                     "content": content[:2000],
                 }
             )
+
+    async def _append_missing_tool_results(
+        self,
+        conversation_id: str,
+        tool_calls: list[ToolCall],
+        answered_ids: set[str],
+        *,
+        messages: list[ChatMessage],
+        emit: EmitFn,
+    ) -> None:
+        """给本轮没有拿到结果的工具调用补占位 tool 消息（取消/中断跳过剩余调用时）。
+
+        OpenAI 兼容接口要求 assistant.tool_calls 之后紧跟覆盖全部 tool_call_id 的
+        tool 消息；缺一条下一轮就 400。占位结果同时落库，刷新后历史依然成对。
+        """
+        for call in tool_calls:
+            if call.id in answered_ids:
+                continue
+            placeholder = ChatMessage.tool(call.id, MISSING_TOOL_RESULT, name=call.name)
+            messages.append(placeholder)
+            answered_ids.add(call.id)
+            await self._save_message(conversation_id, placeholder, emit)
 
     def _parallel_readonly(self, tool_call: ToolCall) -> bool:
         """该调用能否与其他只读调用并发（写类/审查类/子进程类一律串行）。"""

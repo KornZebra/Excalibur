@@ -543,7 +543,8 @@
         var messages = (res && res.messages) || [];
         if (!messages.length) return;
         if (CTFA.timeline) {
-          CTFA.timeline.renderHistory(messages);
+          // 收尾重绘保持用户当前阅读位置：正在上翻时不强行拉回底部，贴底时自动跟随
+          CTFA.timeline.renderHistory(messages, { preserveView: true });
           stripEmpty();
         }
         if (!state.gotResponse) {
@@ -560,7 +561,6 @@
     Promise.all(tasks).then(function () {
       stripEmpty();
       showStream();
-      if (refs.stream) refs.stream.scrollTop = refs.stream.scrollHeight;
     });
   }
 

@@ -13,6 +13,7 @@ from typing import Any
 
 from ...constants import DEFAULT_FLAG_PATTERN
 from ...models.types import ToolOutcome
+from ...storage.attribution import infer_conversation_challenge
 from ..context import ToolContext
 from ..guard import soft_failure
 
@@ -58,10 +59,22 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     note = str(args.get("note") or "").strip()
     source = str(args.get("source") or "agent").strip()
 
+    # 未在下拉框绑定题目的会话，按标题/首条用户消息保守推断，避免 FLAG 丢失题目归属
+    challenge_id = ctx.challenge_id
+    if not challenge_id and ctx.conversation_id:
+        try:
+            conv = await ctx.repos.conversations.get(ctx.conversation_id)
+            if conv:
+                challenge_id = await infer_conversation_challenge(ctx.repos, conv)
+                if challenge_id:
+                    await ctx.repos.conversations.set_challenge(ctx.conversation_id, challenge_id)
+        except Exception:  # noqa: BLE001 - 推断失败不影响 FLAG 记录
+            challenge_id = None
+
     pattern = DEFAULT_FLAG_PATTERN
     challenge = None
-    if ctx.challenge_id:
-        challenge = await ctx.repos.challenges.get(ctx.challenge_id)
+    if challenge_id:
+        challenge = await ctx.repos.challenges.get(challenge_id)
         if challenge and challenge.get("flagPattern"):
             pattern = str(challenge["flagPattern"])
 
@@ -74,7 +87,7 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     record = await ctx.repos.flags.add(
         value=value,
         conversation_id=ctx.conversation_id,
-        challenge_id=ctx.challenge_id,
+        challenge_id=challenge_id,
         fmt=fmt,
         validated=validated,
         source=source,
@@ -87,6 +100,10 @@ async def flag_submit(args: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
             "message": f"记录 flag：{value[:80]}",
             "validated": validated,
             "tool": "flag_submit",
+            "value": value,
+            "flagId": record["id"],
+            "conversationId": ctx.conversation_id,
+            "challengeId": challenge_id,
         },
     )
 

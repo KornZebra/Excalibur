@@ -1,20 +1,22 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#e2e7ee">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#050609">
 <meta name="robots" content="noindex">
 <title>登录 · 湖中剑 Excalibur</title>
 <link rel="icon" type="image/png" href="/logo.png">
 <script>
-/* 首屏前确定深浅主题，避免闪主题；默认明亮，手动切换后持久化，
-   并在登录成功时同步到主控制台（ctfa.theme），保证前后主题一致 */
+/* 首屏前确定深浅主题，避免闪主题；与主控制台共享同一主题：
+   优先读面板主题 ctfa.theme（退出登录/会话过期后保持统一），
+   回退 excalibur.login.theme，缺省暗色 —— 详见 js/login.js */
 (function () {
-  var theme = 'light';
+  var theme = 'dark';
   try {
-    var stored = window.localStorage.getItem('excalibur.login.theme');
+    var stored = window.localStorage.getItem('ctfa.theme')
+      || window.localStorage.getItem('excalibur.login.theme');
     if (stored === 'light' || stored === 'dark') theme = stored;
   } catch (err) { /* ignore */ }
   document.documentElement.setAttribute('data-theme', theme);

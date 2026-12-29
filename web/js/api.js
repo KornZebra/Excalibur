@@ -161,6 +161,12 @@
       return '/api/conversations/' + encodeURIComponent(id) + '/writeup/download?format='
         + encodeURIComponent(format === 'docx' ? 'docx' : 'md');
     },
+    /** 会话全量 JSONL 导出地址；filename 留空时服务端按会话 ID 命名 */
+    sessionExportUrl: function (id, filename) {
+      var name = String(filename || '').trim();
+      var url = '/api/conversations/' + encodeURIComponent(id) + '/export';
+      return name ? url + '?filename=' + encodeURIComponent(name) : url;
+    },
 
     /* ------------------------ 模型选择（DSH ModelSelect） ------------------------ */
     /** 模型目录：{models:[{id,name,model,provider,baseUrl,hasKey,isDefault}], defaultChannel} */

@@ -376,21 +376,23 @@ def test_no_retro_theme_and_login_theme_sync():
     console_scene = read_web("js/console-scene.js")
     assert "retro" not in console_scene
 
-    # 登录页默认明亮
+    # 项目启动默认暗色（登录页与面板一致）
     login_html = read_web("login.html")
-    assert '<html lang="zh-CN" data-theme="light">' in login_html
-    assert "var theme = 'light';" in login_html
+    assert '<html lang="zh-CN" data-theme="dark">' in login_html
+    assert "var theme = 'dark';" in login_html
 
-    # 登录成功 / 切换主题时同步到主控制台 ctfa.theme
+    # 登录成功 / 切换主题 / 退出登录时双向同步 ctfa.theme 与 excalibur.login.theme
     login_js = read_web("js/login.js")
     assert "const CONSOLE_THEME_KEY = 'ctfa.theme';" in login_js
     assert "function syncConsoleTheme" in login_js
-    assert "window.localStorage.setItem(CONSOLE_THEME_KEY, currentTheme())" in login_js
+    assert "window.localStorage.setItem(CONSOLE_THEME_KEY, name);" in login_js
+    assert "window.localStorage.setItem(THEME_KEY, name);" in login_js
     assert login_js.count("syncConsoleTheme();") >= 3
 
-    # 主控制台主题预置优先读取登录主题，缺省明亮
+    # 主控制台主题预置优先读 ctfa.theme，回退 excalibur.login.theme，缺省暗色
     assert "excalibur.login.theme" in index
     assert "var themes = ['light', 'dark'];" in index
+    assert "? stored : 'dark';" in index
 
 
 def test_workbench_handles_401_and_shows_logout():

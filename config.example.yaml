@@ -82,10 +82,10 @@ hitl:
   # ⚠ deprecated（U6）：mode 已由 default_reviewer 取代，保留读取但不再生效。
   #   启动时按 off→none / all→human / whitelist→human 幂等迁移。
   mode: whitelist
-  # U6a 审查模式：human=人工逐条审 | audit_agent=Agent 快速审查（独立小模型自动裁决）
+  # U6a 审查模式：human=人工逐条审 | audit_agent=AI 快速审查（独立小模型自动裁决）
   #           | none=完全访问（信任所有命令，仅免审查，执行治理/隔离照常生效）。
   #           会话级可用 PATCH /api/conversations/{id}/hitl 覆盖（优先级：会话 > 全局）。
-  default_reviewer: human
+  default_reviewer: none   # 默认完全访问；会话级可单独覆盖
   timeout_seconds: 120             # 人工审批等待，超时自动拒绝（fail-closed）
   cli_auto_approve: false          # CLI 模式是否自动批准（仅限本地靶场调试）
   tool_whitelist: [read_file, write_file, list_dir, glob, grep, bash_readonly,
@@ -95,7 +95,7 @@ hitl:
                    analyze_image, search_knowledge_base, download,
                    # v2 挑战级账本（纯本地 DB 写入：无子进程、无网络、无目标交互）
                    idea_upsert, idea_transition, memory_write, blackboard_query]
-  audit_agent:                     # U6b Agent 快速审查器（default_reviewer=audit_agent 时生效）
+  audit_agent:                     # U6b AI 快速审查器（default_reviewer=audit_agent 时生效）
     model_channel: ""              # 审计专用 AI 通道名；留空复用 ai.default_channel
     timeout_seconds: 30            # 单次审计调用上限（秒）
     max_tokens: 512

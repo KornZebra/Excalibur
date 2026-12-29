@@ -79,10 +79,12 @@ function currentTheme() {
   return root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
 }
 
-/** 将登录页主题同步到主控制台，保证登录成功后主题一致。 */
+/** 将当前主题双向同步到面板与登录页存储，保证登录、退出登录时主题一致。 */
 function syncConsoleTheme() {
   try {
-    window.localStorage.setItem(CONSOLE_THEME_KEY, currentTheme());
+    var name = currentTheme();
+    window.localStorage.setItem(CONSOLE_THEME_KEY, name);
+    window.localStorage.setItem(THEME_KEY, name);
   } catch (err) {
     /* ignore */
   }
