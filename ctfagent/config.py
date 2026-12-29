@@ -217,6 +217,11 @@ class ChannelConfig(BaseModel):
     max_retries: int = 3
     #: reasoning 参数适配：透传给 SDK 的 ``reasoning_effort``（如 low/medium/high）
     reasoning_effort: str | None = None
+    #: thinking 模式多轮回传适配：GLM/SiliconFlow 等端点要求 assistant 历史必须携带
+    #: ``reasoning_content`` 字段，否则 400（"The reasoning_content in the thinking
+    #: mode must be passed back to the API"）；DeepSeek 官方端点则恰好相反、拒绝该字段。
+    #: None = 自动探测（首次命中该 400 时自动开启并记住）；True = 强制回传；False = 禁止回传
+    echo_reasoning: bool | None = None
     #: 额外请求头 / 额外 body 字段（适配 GLM thinking、Qwen enable_thinking 等非标准参数）
     extra_headers: dict[str, str] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)

@@ -99,6 +99,8 @@ class OpenAICompatibleClient(ModelClient):
             default_headers=channel.extra_headers or None,
         )
         self._stream_options_supported = True
+        # thinking 模式回传适配：None=自动探测（首次命中 400 后翻转并记住）
+        self._echo_reasoning: bool | None = channel.echo_reasoning
 
     # ------------------------------------------------------------------
     def _build_kwargs(
@@ -114,7 +116,9 @@ class OpenAICompatibleClient(ModelClient):
             # 最后一道闸门：历史消息可能来自工具结果或磁盘文件名，含无法编码为
             # UTF-8 的孤立代理字符时，httpx 序列化请求体会抛
             # ``UnicodeEncodeError: surrogates not allowed``，整轮解题直接失败。
-            "messages": clean_value([m.to_openai() for m in messages]),
+            "messages": clean_value(
+                [m.to_openai(echo_reasoning=bool(self._echo_reasoning)) for m in messages]
+            ),
             "max_tokens": int(max_tokens_override or chan.max_completion_tokens),
             "stream": True,
         }
@@ -141,17 +145,36 @@ class OpenAICompatibleClient(ModelClient):
         max_tokens: int | None = None,
     ) -> ModelResponse:
         kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
-        try:
-            return await self._chat_stream(kwargs, messages, on_delta, on_reasoning)
-        except Exception as exc:  # noqa: BLE001 - 需要按错误类型降级重试
-            text = str(exc).lower()
-            # 部分端点不支持 stream_options，去掉后重试一次
-            if self._stream_options_supported and ("stream_options" in text or "include_usage" in text):
-                logger.debug("通道 %s 不支持 stream_options，降级重试", self.channel.name)
-                self._stream_options_supported = False
-                kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
+        # 端点能力降级重试：thinking 模式要求回传 reasoning_content（400）→
+        # 自动开启 echo_reasoning；stream_options 不支持 → 去掉。各至多一次。
+        for _attempt in range(3):
+            try:
                 return await self._chat_stream(kwargs, messages, on_delta, on_reasoning)
-            raise
+            except Exception as exc:  # noqa: BLE001 - 需要按错误类型降级重试
+                text = str(exc).lower()
+                # GLM/SiliconFlow 等 thinking 端点：assistant 历史必须携带 reasoning_content。
+                # None=自动探测翻转；False=该端点拒绝该字段（DeepSeek 官方），保持原报错；
+                # 已是 True 仍报错说明另有原因，不翻转以免吞掉真实错误。
+                if (
+                    self._echo_reasoning is None
+                    and "reasoning_content" in text
+                    and ("must be passed back" in text or "400" in text or "thinking" in text)
+                ):
+                    logger.warning(
+                        "通道 %s 处于 thinking 模式且要求回传 reasoning_content，自动开启 echo_reasoning 并重试",
+                        self.channel.name,
+                    )
+                    self._echo_reasoning = True
+                    kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
+                    continue
+                # 部分端点不支持 stream_options，去掉后重试一次
+                if self._stream_options_supported and ("stream_options" in text or "include_usage" in text):
+                    logger.debug("通道 %s 不支持 stream_options，降级重试", self.channel.name)
+                    self._stream_options_supported = False
+                    kwargs = self._build_kwargs(messages, tools, max_tokens_override=max_tokens)
+                    continue
+                raise
+        raise RuntimeError("unreachable: chat retry loop exhausted")  # pragma: no cover
 
     async def _chat_stream(
         self,

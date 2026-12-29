@@ -81,7 +81,14 @@ class ChatMessage(BaseModel):
         return cls(role="tool", content=content, tool_call_id=tool_call_id, name=name)
 
     # -- 转换 -------------------------------------------------------------
-    def to_openai(self) -> dict[str, Any]:
+    def to_openai(self, echo_reasoning: bool = False) -> dict[str, Any]:
+        """转 OpenAI 兼容请求体。
+
+        ``echo_reasoning=True`` 时 assistant 消息携带 ``reasoning_content`` 字段：
+        GLM/SiliconFlow 等 thinking 端点要求多轮回传该字段，否则 400。历史消息
+        缺失 reasoning（压缩占位、旧数据）时以空串占位，满足字段存在性校验。
+        """
+        reasoning_field = {"reasoning_content": self.reasoning or ""} if echo_reasoning else {}
         if self.role == "tool":
             payload: dict[str, Any] = {
                 "role": "tool",
@@ -96,8 +103,11 @@ class ChatMessage(BaseModel):
                 "role": "assistant",
                 "content": self.content or None,
                 "tool_calls": [tc.to_openai() for tc in self.tool_calls],
+                **reasoning_field,
             }
             return payload
+        if self.role == "assistant":
+            return {"role": "assistant", "content": self.content, **reasoning_field}
         return {"role": self.role, "content": self.content}
 
     def text_for_estimate(self) -> str:

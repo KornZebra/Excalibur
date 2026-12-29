@@ -39,6 +39,9 @@ ai:
       timeout_seconds: 600
       max_retries: 3
       # reasoning_effort: "medium"              # 支持 reasoning 的模型可开启
+      # echo_reasoning: null                    # thinking 模式多轮回传：null=自动探测(默认)，
+      #                                         # true=强制回传 reasoning_content（GLM/SiliconFlow 类端点），
+      #                                         # false=禁止回传（DeepSeek 官方端点拒绝该字段）
       # extra_body: { "thinking": { "type": "enabled" } }
 
 agent:

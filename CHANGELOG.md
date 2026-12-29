@@ -3,6 +3,20 @@
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 所有机制类改动均带独立开关，关闭即退回旧行为，升级不需要改配置。
 
+## [1.4.1] - 2026-12-29
+
+### 修复 · thinking 模式多轮调用 400
+
+- GLM/SiliconFlow 等 thinking 端点要求多轮对话时 assistant 历史携带 `reasoning_content`
+  字段（错误信息：The reasoning_content in the thinking mode must be passed back to the API），
+  此前序列化层从不输出该字段，导致第二轮调用起全部通道 400。
+- `ChatMessage.to_openai(echo_reasoning=)` 支持 assistant 消息回传 `reasoning_content`
+  （历史缺失时以空串占位）；新增通道配置 `ai.channels.*.echo_reasoning`：
+  `None`（默认，自动探测：首次命中该 400 时自动开启并进程内记忆）/ `true` 强制回传 /
+  `false` 禁止回传（DeepSeek 官方端点拒绝该字段，保持旧行为）。
+- 回归测试 `tests/test_echo_reasoning.py`（7 项）：序列化字段、自动探测翻转、
+  显式开/关语义、无关 400 不误翻转。
+
 ## [1.4.0] - 2026-12-29
 
 ### 新增 · 知识库（KB）：外源 writeup 沉淀与自动检索
